@@ -1,0 +1,782 @@
+//! SQLite index of device assets and PikPak items.
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::Result;
+use crate::types::*;
+
+pub mod state {
+    pub const PENDING: &str = "pending";
+    pub const UPLOADING: &str = "uploading";
+    pub const VERIFIED: &str = "verified";
+    /// Same name + size already present in PikPak (e.g. Google Takeout).
+    pub const MATCHED: &str = "matched";
+    pub const FAILED: &str = "failed";
+    /// Removed from the device after backup ("Free up space").
+    pub const DELETED_LOCAL: &str = "deleted_local";
+    /// User deleted the PikPak copy on purpose; do not upload again.
+    pub const EXCLUDED: &str = "excluded";
+}
+use state::*;
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS backup_folders(
+  local_folder_id TEXT PRIMARY KEY,
+  local_name TEXT NOT NULL,
+  remote_name TEXT NOT NULL,
+  enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_assets(
+  local_id TEXT PRIMARY KEY,
+  folder_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  taken_at INTEGER NOT NULL,
+  modified_at INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  remote_path TEXT,
+  error TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  seen_gen INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  companion_of TEXT
+);
+CREATE INDEX IF NOT EXISTS la_state ON local_assets(state);
+CREATE INDEX IF NOT EXISTS la_taken ON local_assets(taken_at);
+CREATE INDEX IF NOT EXISTS la_name_size ON local_assets(name COLLATE NOCASE, size);
+CREATE INDEX IF NOT EXISTS la_folder ON local_assets(folder_id);
+CREATE TABLE IF NOT EXISTS remote_items(
+  path TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime INTEGER,
+  etag TEXT,
+  kind TEXT NOT NULL,
+  taken_at INTEGER,
+  date_source TEXT,
+  thumb_key TEXT,
+  origin TEXT NOT NULL,
+  local_id TEXT,
+  sidecar TEXT,
+  scan_gen INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ri_name_size ON remote_items(name COLLATE NOCASE, size);
+CREATE INDEX IF NOT EXISTS ri_taken ON remote_items(taken_at);
+CREATE INDEX IF NOT EXISTS ri_local ON remote_items(local_id);
+CREATE TABLE IF NOT EXISTS scan_roots(path TEXT PRIMARY KEY, enabled INTEGER NOT NULL, last_scan INTEGER);
+"#;
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub struct Db {
+    pub conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalRow {
+    pub local_id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub size: u64,
+    pub kind: MediaKind,
+    pub taken_at: i64,
+    pub state: String,
+    pub remote_path: Option<String>,
+    pub companion_of: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteRow {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime: Option<i64>,
+    pub kind: MediaKind,
+    pub taken_at: Option<i64>,
+    pub date_source: Option<DateSource>,
+    pub thumb_key: Option<String>,
+    pub sidecar: Option<String>,
+}
+
+fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteRow> {
+    Ok(RemoteRow {
+        path: r.get(0)?,
+        name: r.get(1)?,
+        size: r.get::<_, i64>(2)? as u64,
+        mtime: r.get(3)?,
+        kind: MediaKind::parse(&r.get::<_, String>(4)?),
+        taken_at: r.get(5)?,
+        date_source: r.get::<_, Option<String>>(6)?.and_then(|s| DateSource::parse(&s)),
+        thumb_key: r.get(7)?,
+        sidecar: r.get(8)?,
+    })
+}
+const REMOTE_COLS: &str = "path, name, size, mtime, kind, taken_at, date_source, thumb_key, sidecar";
+
+fn local_from_row(r: &rusqlite::Row) -> rusqlite::Result<LocalRow> {
+    Ok(LocalRow {
+        local_id: r.get(0)?,
+        folder_id: r.get(1)?,
+        name: r.get(2)?,
+        size: r.get::<_, i64>(3)? as u64,
+        kind: MediaKind::parse(&r.get::<_, String>(4)?),
+        taken_at: r.get(5)?,
+        state: r.get(6)?,
+        remote_path: r.get(7)?,
+        companion_of: r.get(8)?,
+    })
+}
+const LOCAL_COLS: &str = "local_id, folder_id, name, size, kind, taken_at, state, remote_path, companion_of";
+
+impl Db {
+    pub fn open(path: &str) -> Result<Db> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Db> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Db> {
+        conn.execute_batch(SCHEMA)?;
+        // Databases created before Live Photo support lack companion_of.
+        let has_companion: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('local_assets') WHERE name='companion_of'")?
+            .exists([])?;
+        if !has_companion {
+            conn.execute_batch("ALTER TABLE local_assets ADD COLUMN companion_of TEXT;")?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS la_companion ON local_assets(companion_of);")?;
+        Ok(Db { conn })
+    }
+
+    // ---- settings ----
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> Result<Settings> {
+        let d = Settings::default();
+        let get = |k: &str| self.get_setting(k);
+        let b = |v: Option<String>, def: bool| v.map(|s| s == "1").unwrap_or(def);
+        Ok(Settings {
+            root_name: get("root_name")?.unwrap_or(d.root_name),
+            wifi_only: b(get("wifi_only")?, d.wifi_only),
+            charging_only: b(get("charging_only")?, d.charging_only),
+            min_battery_percent: get("min_battery_percent")?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(d.min_battery_percent),
+            schedule_enabled: b(get("schedule_enabled")?, d.schedule_enabled),
+            schedule_time_minutes: get("schedule_time_minutes")?
+                .and_then(|s| s.parse().ok())
+                .filter(|m| *m < 1440)
+                .unwrap_or(d.schedule_time_minutes),
+            backup_new_media: b(get("backup_new_media")?, d.backup_new_media),
+            backup_videos: b(get("backup_videos")?, d.backup_videos),
+            upload_concurrency: get("upload_concurrency")?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(d.upload_concurrency),
+        })
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> Result<()> {
+        let bs = |v: bool| if v { "1" } else { "0" };
+        self.set_setting("root_name", &s.root_name)?;
+        self.set_setting("wifi_only", bs(s.wifi_only))?;
+        self.set_setting("charging_only", bs(s.charging_only))?;
+        self.set_setting("min_battery_percent", &s.min_battery_percent.to_string())?;
+        self.set_setting("schedule_enabled", bs(s.schedule_enabled))?;
+        self.set_setting("schedule_time_minutes", &s.schedule_time_minutes.to_string())?;
+        self.set_setting("backup_new_media", bs(s.backup_new_media))?;
+        self.set_setting("backup_videos", bs(s.backup_videos))?;
+        self.set_setting("upload_concurrency", &s.upload_concurrency.to_string())?;
+        Ok(())
+    }
+
+    // ---- backup folders ----
+
+    pub fn list_folders(&self) -> Result<Vec<BackupFolder>> {
+        let mut st = self.conn.prepare(
+            "SELECT local_folder_id, local_name, remote_name, enabled FROM backup_folders ORDER BY local_name",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(BackupFolder {
+                local_folder_id: r.get(0)?,
+                local_name: r.get(1)?,
+                remote_name: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_folder(&self, f: &BackupFolder) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO backup_folders(local_folder_id, local_name, remote_name, enabled) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(local_folder_id) DO UPDATE SET local_name=excluded.local_name,
+             remote_name=excluded.remote_name, enabled=excluded.enabled",
+            params![f.local_folder_id, f.local_name, f.remote_name, f.enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_folder(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM backup_folders WHERE local_folder_id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn folder(&self, id: &str) -> Result<Option<BackupFolder>> {
+        Ok(self.list_folders()?.into_iter().find(|f| f.local_folder_id == id))
+    }
+
+    // ---- local assets ----
+
+    pub fn next_local_gen(&self) -> Result<i64> {
+        let g = self.get_setting("local_gen")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) + 1;
+        self.set_setting("local_gen", &g.to_string())?;
+        Ok(g)
+    }
+
+    pub fn upsert_local_assets(&mut self, folder_id: &str, gen: i64, assets: &[LocalAssetInput]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut sel = tx.prepare("SELECT size, state FROM local_assets WHERE local_id=?1")?;
+            let mut ins = tx.prepare(
+                "INSERT INTO local_assets(local_id, folder_id, name, size, kind, taken_at, modified_at, state, seen_gen, updated_at, companion_of)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10)",
+            )?;
+            let mut touch = tx.prepare(
+                "UPDATE local_assets SET seen_gen=?2, name=?3, taken_at=?4, modified_at=?5, folder_id=?6, companion_of=?7 WHERE local_id=?1",
+            )?;
+            let mut changed = tx.prepare(
+                "UPDATE local_assets SET seen_gen=?2, name=?3, size=?4, taken_at=?5, modified_at=?6,
+                 state='pending', remote_path=NULL, error=NULL, attempts=0, updated_at=?7, folder_id=?8, companion_of=?9 WHERE local_id=?1",
+            )?;
+            let ts = now();
+            for a in assets {
+                let existing: Option<(i64, String)> =
+                    sel.query_row([&a.local_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                match existing {
+                    None => {
+                        ins.execute(params![
+                            a.local_id, folder_id, a.file_name, a.size as i64, a.kind.as_str(),
+                            a.taken_at, a.modified_at, gen, ts, a.companion_of
+                        ])?;
+                    }
+                    Some((size, st)) if size as u64 != a.size && st != UPLOADING => {
+                        // Edited on device: back it up again.
+                        changed.execute(params![
+                            a.local_id, gen, a.file_name, a.size as i64, a.taken_at, a.modified_at, ts, folder_id,
+                            a.companion_of
+                        ])?;
+                    }
+                    Some((_, st)) => {
+                        if st == DELETED_LOCAL {
+                            // Reappeared (e.g. restored from Recently Deleted).
+                            tx.execute(
+                                "UPDATE local_assets SET state='verified' WHERE local_id=?1 AND remote_path IS NOT NULL",
+                                [&a.local_id],
+                            )?;
+                        }
+                        touch.execute(params![a.local_id, gen, a.file_name, a.taken_at, a.modified_at, folder_id, a.companion_of])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rows of `folder_id` not seen in generation `gen` have left the device.
+    pub fn finish_local_gen(&mut self, folder_id: &str, gen: i64) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE remote_items SET local_id=NULL WHERE local_id IN
+             (SELECT local_id FROM local_assets WHERE folder_id=?1 AND seen_gen<?2)",
+            params![folder_id, gen],
+        )?;
+        // Backed-up ones stay as history (state deleted_local); the rest are forgotten.
+        tx.execute(
+            "UPDATE local_assets SET state='deleted_local', updated_at=?3
+             WHERE folder_id=?1 AND seen_gen<?2 AND state IN ('verified','matched','deleted_local')",
+            params![folder_id, gen, now()],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM local_assets WHERE folder_id=?1 AND seen_gen<?2 AND state NOT IN ('verified','matched','deleted_local','uploading')",
+            params![folder_id, gen],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    pub fn companions(&self, main_id: &str) -> Result<Vec<LocalRow>> {
+        let mut st = self.conn.prepare(&format!("SELECT {LOCAL_COLS} FROM local_assets WHERE companion_of=?1"))?;
+        let rows = st.query_map([main_id], local_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// PikPak paths of companion files (Live Photo videos) uploaded for the assets at `paths`.
+    pub fn companion_remote_paths(&self, main_remote_path: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.remote_path FROM local_assets c JOIN local_assets m ON c.companion_of=m.local_id
+             WHERE m.remote_path=?1 AND c.remote_path IS NOT NULL AND c.state IN ('verified','matched','deleted_local')",
+        )?;
+        let rows = st.query_map([main_remote_path], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn local(&self, local_id: &str) -> Result<Option<LocalRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {LOCAL_COLS} FROM local_assets WHERE local_id=?1"),
+                [local_id],
+                local_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Pending assets in enabled folders, oldest first.
+    pub fn pending_uploads(&self, limit: u32, include_videos: bool) -> Result<Vec<LocalRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {LOCAL_COLS} FROM local_assets l
+             JOIN backup_folders f ON f.local_folder_id=l.folder_id AND f.enabled=1
+             WHERE (l.state='pending' OR (l.state='failed' AND l.attempts<5))
+               AND (?2=1 OR l.kind='photo' OR l.companion_of IS NOT NULL)
+             ORDER BY l.state='failed', l.companion_of IS NOT NULL, l.taken_at ASC LIMIT ?1"
+        ))?;
+        let rows = st.query_map(params![limit, include_videos as i64], local_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_local_state(&self, local_id: &str, state: &str, remote_path: Option<&str>, error: Option<&str>) -> Result<()> {
+        let bump = if state == FAILED { 1 } else { 0 };
+        self.conn.execute(
+            "UPDATE local_assets SET state=?2, remote_path=COALESCE(?3, remote_path), error=?4,
+             attempts=attempts+?5, updated_at=?6 WHERE local_id=?1",
+            params![local_id, state, remote_path, error, bump, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_stale_uploads(&self) -> Result<u64> {
+        Ok(self.conn.execute("UPDATE local_assets SET state='pending' WHERE state='uploading'", [])? as u64)
+    }
+
+    pub fn status(&self) -> Result<BackupStatus> {
+        let one = |sql: &str| -> Result<(u64, u64)> {
+            Ok(self.conn.query_row(sql, [], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64))
+            })?)
+        };
+        // Counts are per photo/video; a Live Photo's video is part of its photo.
+        let (total, _) = one("SELECT COUNT(*), 0 FROM local_assets WHERE state!='deleted_local' AND companion_of IS NULL")?;
+        let (pending, pending_bytes) = one(
+            "SELECT COUNT(DISTINCT COALESCE(l.companion_of, l.local_id)), SUM(l.size) FROM local_assets l JOIN backup_folders f
+             ON f.local_folder_id=l.folder_id AND f.enabled=1 WHERE l.state IN ('pending','failed')",
+        )?;
+        let (uploading, _) =
+            one("SELECT COUNT(DISTINCT COALESCE(companion_of, local_id)), 0 FROM local_assets WHERE state='uploading'")?;
+        let (backed_up, _) =
+            one("SELECT COUNT(*), 0 FROM local_assets WHERE state IN ('verified','matched') AND companion_of IS NULL")?;
+        let (failed, _) =
+            one("SELECT COUNT(DISTINCT COALESCE(companion_of, local_id)), 0 FROM local_assets WHERE state='failed'")?;
+        Ok(BackupStatus {
+            total_local: total,
+            pending,
+            pending_bytes,
+            uploading,
+            backed_up,
+            failed,
+            freeable_bytes: self.conn.query_row(
+                "SELECT COALESCE(SUM(size),0) FROM local_assets WHERE state IN ('verified','matched')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64,
+            freeable_count: backed_up,
+        })
+    }
+
+    pub fn cleanup_candidates(&self) -> Result<CleanupPlan> {
+        let mut st = self.conn.prepare(
+            "SELECT l.local_id, l.size FROM local_assets l
+             JOIN remote_items r ON r.path=l.remote_path AND r.size=l.size
+             WHERE l.state IN ('verified','matched') AND l.companion_of IS NULL
+               AND NOT EXISTS (SELECT 1 FROM local_assets c WHERE c.companion_of=l.local_id AND c.state!='deleted_local'
+                 AND (c.state NOT IN ('verified','matched')
+                      OR NOT EXISTS (SELECT 1 FROM remote_items rc WHERE rc.path=c.remote_path AND rc.size=c.size)))
+             ORDER BY l.taken_at",
+        )?;
+        let mut ids = vec![];
+        let mut total = 0u64;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (id, sz) = row?;
+            ids.push(id);
+            total += sz as u64;
+        }
+        Ok(CleanupPlan { local_ids: ids, total_bytes: total })
+    }
+
+    pub fn mark_deleted_locally(&mut self, ids: &[String]) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE local_assets SET state='deleted_local', updated_at=?2 WHERE local_id=?1 AND state IN ('verified','matched')",
+                params![id, now()],
+            )?;
+            tx.execute("UPDATE remote_items SET local_id=NULL WHERE local_id=?1", [id])?;
+            tx.execute(
+                "UPDATE remote_items SET local_id=NULL WHERE local_id IN (SELECT local_id FROM local_assets WHERE companion_of=?1)",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE local_assets SET state='deleted_local', updated_at=?2 WHERE companion_of=?1 AND state IN ('verified','matched')",
+                params![id, now()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    // ---- remote items ----
+
+    pub fn remote_exists(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM remote_items WHERE path=?1", [path], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    pub fn remote(&self, path: &str) -> Result<Option<RemoteRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {REMOTE_COLS} FROM remote_items WHERE path=?1"),
+                [path],
+                remote_from_row,
+            )
+            .optional()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_remote(
+        &self,
+        path: &str,
+        name: &str,
+        size: u64,
+        mtime: Option<i64>,
+        etag: Option<&str>,
+        kind: MediaKind,
+        origin: &str,
+        scan_gen: i64,
+    ) -> Result<()> {
+        // A changed size means a different file: drop derived metadata.
+        self.conn.execute(
+            "INSERT INTO remote_items(path, name, size, mtime, etag, kind, origin, scan_gen)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(path) DO UPDATE SET
+               taken_at = CASE WHEN remote_items.size=excluded.size THEN remote_items.taken_at ELSE NULL END,
+               date_source = CASE WHEN remote_items.size=excluded.size THEN remote_items.date_source ELSE NULL END,
+               thumb_key = CASE WHEN remote_items.size=excluded.size THEN remote_items.thumb_key ELSE NULL END,
+               size=excluded.size, mtime=excluded.mtime, etag=excluded.etag, scan_gen=excluded.scan_gen",
+            params![path, name, size as i64, mtime, etag, kind.as_str(), origin, scan_gen],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_backup(&self, local: &LocalRow, remote_path: &str, mtime: Option<i64>) -> Result<()> {
+        let name = crate::naming::file_name(remote_path);
+        self.conn.execute(
+            "INSERT INTO remote_items(path, name, size, mtime, kind, taken_at, date_source, origin, local_id)
+             VALUES(?1,?2,?3,?4,?5,?6,'device','backup',?7)
+             ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime,
+               taken_at=excluded.taken_at, date_source='device', local_id=excluded.local_id",
+            params![remote_path, name, local.size as i64, mtime, local.kind.as_str(), local.taken_at, local.local_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_remote_date(&self, path: &str, ts: i64, src: DateSource) -> Result<()> {
+        self.conn.execute(
+            "UPDATE remote_items SET taken_at=?2, date_source=?3 WHERE path=?1",
+            params![path, ts, src.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_remote_thumb(&self, path: &str, key: &str) -> Result<()> {
+        self.conn.execute("UPDATE remote_items SET thumb_key=?2 WHERE path=?1", params![path, key])?;
+        Ok(())
+    }
+
+    pub fn set_sidecar(&self, media_path: &str, json_path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE remote_items SET sidecar=?2 WHERE path=?1",
+            params![media_path, json_path],
+        )?;
+        Ok(())
+    }
+
+    /// Remove rows under `root` not refreshed by scan `gen`. Linked device assets go back to pending.
+    pub fn sweep_remote(&mut self, root: &str, gen: i64) -> Result<u64> {
+        // Exact prefix match (LIKE would treat '_' as a wildcard and ignore case).
+        let prefix = format!("{}/", crate::naming::normalize(root).trim_end_matches('/'));
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE local_assets SET state='pending', remote_path=NULL WHERE state IN ('verified','matched')
+             AND remote_path IN (SELECT path FROM remote_items WHERE substr(path,1,length(?1))=?1 AND scan_gen<?2)",
+            params![prefix, gen],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM remote_items WHERE substr(path,1,length(?1))=?1 AND scan_gen<?2",
+            params![prefix, gen],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    /// PikPak copies vanished or changed: device items are no longer safe, back them up again.
+    pub fn revert_missing(&mut self, items: &[(String, String)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (local_id, path) in items {
+            tx.execute(
+                "UPDATE local_assets SET state='pending', remote_path=NULL WHERE local_id=?1",
+                [local_id],
+            )?;
+            tx.execute("DELETE FROM remote_items WHERE path=?1", [path])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// User deleted PikPak copies on purpose.
+    pub fn forget_remote(&mut self, paths: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for p in paths {
+            tx.execute(
+                "UPDATE local_assets SET state='excluded' WHERE remote_path=?1 AND state IN ('verified','matched')",
+                [p],
+            )?;
+            tx.execute("DELETE FROM remote_items WHERE path=?1", [p])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Link device assets to PikPak items with identical name and size.
+    pub fn match_local_to_remote(&mut self) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE local_assets SET state='matched', error=NULL,
+               remote_path=(SELECT r.path FROM remote_items r WHERE r.name=local_assets.name COLLATE NOCASE AND r.size=local_assets.size LIMIT 1)
+             WHERE state IN ('pending','failed') AND EXISTS
+               (SELECT 1 FROM remote_items r WHERE r.name=local_assets.name COLLATE NOCASE AND r.size=local_assets.size)",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE remote_items SET local_id=(SELECT l.local_id FROM local_assets l
+               WHERE l.remote_path=remote_items.path AND l.state IN ('verified','matched') LIMIT 1)
+             WHERE local_id IS NULL AND EXISTS (SELECT 1 FROM local_assets l
+               WHERE l.remote_path=remote_items.path AND l.state IN ('verified','matched'))",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    pub fn needs_date(&self, limit: u32) -> Result<Vec<RemoteRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {REMOTE_COLS} FROM remote_items WHERE date_source IS NULL ORDER BY mtime DESC LIMIT ?1"
+        ))?;
+        let rows = st.query_map([limit], remote_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn remote_rows_for_index(&self) -> Result<Vec<RemoteRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {REMOTE_COLS} FROM remote_items
+             WHERE (date_source IS NOT NULL AND date_source!='mtime') OR thumb_key IS NOT NULL"
+        ))?;
+        let rows = st.query_map([], remote_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- scan roots ----
+
+    pub fn scan_roots(&self) -> Result<Vec<ScanRoot>> {
+        let mut st = self.conn.prepare("SELECT path, enabled, last_scan FROM scan_roots ORDER BY path")?;
+        let rows = st.query_map([], |r| {
+            Ok(ScanRoot { path: r.get(0)?, enabled: r.get::<_, i64>(1)? != 0, last_scan: r.get(2)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_scan_root(&self, path: &str, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO scan_roots(path, enabled) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET enabled=excluded.enabled",
+            params![path, enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_scan_root(&self, path: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM scan_roots WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    pub fn touch_scan_root(&self, path: &str) -> Result<()> {
+        self.conn.execute("UPDATE scan_roots SET last_scan=?2 WHERE path=?1", params![path, now()])?;
+        Ok(())
+    }
+
+    /// Is `path` already claimed by a backed-up or in-flight device asset?
+    pub fn path_reserved(&self, path: &str, except_local_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM local_assets WHERE remote_path=?1 AND local_id!=?2
+                 AND state IN ('uploading','verified','matched','deleted_local')",
+                params![path, except_local_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Fill missing date/thumbnail from another device's index entry.
+    pub fn merge_index_entry(&self, e: &crate::index::IndexEntry) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE remote_items SET
+               taken_at = CASE WHEN (date_source IS NULL OR date_source='mtime') AND ?3 IS NOT NULL THEN ?3 ELSE taken_at END,
+               date_source = CASE WHEN (date_source IS NULL OR date_source='mtime') AND ?3 IS NOT NULL THEN ?4 ELSE date_source END,
+               thumb_key = COALESCE(thumb_key, ?5)
+             WHERE path=?1 AND size=?2",
+            params![e.p, e.s as i64, e.t, e.ds, e.th],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn next_scan_gen(&self) -> Result<i64> {
+        let g = self.get_setting("scan_gen")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) + 1;
+        self.set_setting("scan_gen", &g.to_string())?;
+        Ok(g)
+    }
+
+    // ---- timeline ----
+
+    /// Device items show only when they are in PikPak or queued for backup (enabled folder, and
+    /// videos only when video backup is on). PikPak items show unless linked to a device item.
+    pub fn timeline(&self, cursor: Option<&TimelineCursor>, limit: u32, include_videos: bool) -> Result<TimelinePage> {
+        let (ts, key) = match cursor {
+            Some(c) => (c.taken_at, c.key.clone()),
+            None => (i64::MAX, String::new()),
+        };
+        let mut st = self.conn.prepare(
+            "SELECT key, local_id, remote_path, name, kind, size, taken_at, date_source, badge FROM (
+               SELECT 'l:'||local_id AS key, local_id, remote_path, name, kind, size, taken_at,
+                 'device' AS date_source,
+                 CASE COALESCE(
+                     (SELECT c.state FROM local_assets c WHERE c.companion_of=m.local_id
+                        AND m.state IN ('verified','matched') AND c.state IN ('uploading','failed','pending')
+                      ORDER BY c.state='uploading' DESC, c.state='failed' DESC LIMIT 1),
+                     m.state)
+                   WHEN 'verified' THEN 'backed_up' WHEN 'matched' THEN 'backed_up'
+                   WHEN 'uploading' THEN 'uploading' WHEN 'failed' THEN 'failed' ELSE 'not' END AS badge
+               FROM local_assets m WHERE state!='deleted_local' AND companion_of IS NULL
+                 AND (state IN ('verified','matched','uploading')
+                   OR ((?4=1 OR kind='photo') AND EXISTS
+                     (SELECT 1 FROM backup_folders f WHERE f.local_folder_id=m.folder_id AND f.enabled=1)))
+               UNION ALL
+               SELECT 'r:'||path, NULL, path, name, kind, size, COALESCE(taken_at, mtime, 0), date_source, 'cloud'
+               FROM remote_items WHERE local_id IS NULL
+                 AND path NOT IN (SELECT remote_path FROM local_assets WHERE companion_of IS NOT NULL AND remote_path IS NOT NULL)
+             ) WHERE taken_at < ?1 OR (taken_at = ?1 AND key < ?2)
+             ORDER BY taken_at DESC, key DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(
+            params![ts, key, limit, include_videos],
+            |r| {
+                let badge = match r.get::<_, String>(8)?.as_str() {
+                    "backed_up" => Badge::BackedUp,
+                    "uploading" => Badge::Uploading,
+                    "failed" => Badge::Failed,
+                    "cloud" => Badge::CloudOnly,
+                    _ => Badge::NotBackedUp,
+                };
+                Ok(TimelineItem {
+                    key: r.get(0)?,
+                    local_id: r.get(1)?,
+                    remote_path: r.get(2)?,
+                    file_name: r.get(3)?,
+                    kind: MediaKind::parse(&r.get::<_, String>(4)?),
+                    size: r.get::<_, i64>(5)? as u64,
+                    taken_at: r.get(6)?,
+                    date_source: r.get::<_, Option<String>>(7)?.and_then(|s| DateSource::parse(&s)),
+                    badge,
+                })
+            },
+        )?;
+        let items: Vec<TimelineItem> = rows.collect::<rusqlite::Result<_>>()?;
+        let next = if items.len() as u32 == limit {
+            items.last().map(|i| TimelineCursor { taken_at: i.taken_at, key: i.key.clone() })
+        } else {
+            None
+        };
+        Ok(TimelinePage { items, next })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_database_without_companion_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE local_assets(local_id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, name TEXT NOT NULL,
+                   size INTEGER NOT NULL, kind TEXT NOT NULL, taken_at INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+                   state TEXT NOT NULL DEFAULT 'pending', remote_path TEXT, error TEXT,
+                   attempts INTEGER NOT NULL DEFAULT 0, seen_gen INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+                 INSERT INTO local_assets(local_id, folder_id, name, size, kind, taken_at, modified_at, state, updated_at)
+                   VALUES('A','f','a.jpg',1,'photo',1,1,'verified',1);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let a = db.local("A").unwrap().unwrap();
+        assert_eq!(a.state, "verified");
+        assert_eq!(a.companion_of, None);
+        // Opening again is a no-op.
+        drop(db);
+        Db::open(path.to_str().unwrap()).unwrap();
+    }
+}

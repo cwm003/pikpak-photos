@@ -1,0 +1,14 @@
+.env
+target/
+**/build/
+.gradle/
+local.properties
+*.xcuserstate
+xcuserdata/
+DerivedData/
+.DS_Store
+core/bindings/
+android/app/src/main/jniLibs/
+android/app/src/main/java/uniffi/
+ios/Generated/
+ios/*.xcodeproj/

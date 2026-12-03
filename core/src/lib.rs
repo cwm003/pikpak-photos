@@ -1,0 +1,19 @@
+//! Shared core for PikPak Photos: WebDAV backup, device/PikPak index, timeline.
+
+uniffi::setup_scaffolding!();
+
+pub mod dates;
+pub mod dav;
+pub mod db;
+pub mod engine;
+pub mod error;
+pub mod index;
+pub mod media;
+pub mod naming;
+#[doc(hidden)]
+pub mod testutil;
+pub mod types;
+
+pub use engine::{Engine, PlatformBridge};
+pub use error::CoreError;
+pub use types::*;

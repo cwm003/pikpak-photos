@@ -1,0 +1,515 @@
+//! End-to-end flow against a real WebDAV server (dav-server on a temp dir).
+
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use pikpak_core::*;
+use tokio::net::TcpListener;
+
+struct FakePlatform {
+    logs: Mutex<Vec<String>>,
+}
+
+impl PlatformBridge for FakePlatform {
+    fn render_thumbnail(&self, source_path: String, _kind: MediaKind, dest_path: String, _max: u32) -> bool {
+        let src = std::fs::read(source_path).unwrap();
+        std::fs::write(dest_path, [b"THUMB".as_slice(), &src[..src.len().min(8)]].concat()).is_ok()
+    }
+    fn render_remote_video_thumbnail(&self, request: HttpRequest, dest_path: String, _max: u32) -> bool {
+        assert!(request.headers.contains_key("Authorization"));
+        std::fs::write(dest_path, b"VTHUMB").is_ok()
+    }
+    fn log(&self, message: String) {
+        self.logs.lock().unwrap().push(message);
+    }
+}
+
+async fn start_server(dir: &Path) -> String {
+    let dav = DavHandler::builder()
+        .filesystem(LocalFs::new(dir, false, false, false))
+        .locksystem(FakeLs::new())
+        .build_handler();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let dav = dav.clone();
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req| {
+                            let dav = dav.clone();
+                            async move { Ok::<_, Infallible>(dav.handle(req).await) }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+fn write(root: &Path, rel: &str, data: &[u8]) -> PathBuf {
+    let p = root.join(rel.trim_start_matches('/'));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, data).unwrap();
+    p
+}
+
+fn mp4_with_creation(unix: i64) -> Vec<u8> {
+    let mac = (unix + 2_082_844_800) as u32;
+    let mut ftyp = vec![0, 0, 0, 16];
+    ftyp.extend_from_slice(b"ftypisom\0\0\0\0");
+    let mut mvhd = 28u32.to_be_bytes().to_vec();
+    mvhd.extend_from_slice(b"mvhd\0\0\0\0");
+    mvhd.extend_from_slice(&mac.to_be_bytes());
+    mvhd.extend_from_slice(&[0; 12]);
+    let mut moov = ((8 + mvhd.len()) as u32).to_be_bytes().to_vec();
+    moov.extend_from_slice(b"moov");
+    moov.extend(mvhd);
+    let mut mdat = 4000u32.to_be_bytes().to_vec();
+    mdat.extend_from_slice(b"mdat");
+    mdat.resize(4000, 1);
+    [ftyp, mdat, moov].concat()
+}
+
+fn asset(id: &str, name: &str, size: u64, taken: i64) -> LocalAssetInput {
+    LocalAssetInput {
+        local_id: id.into(),
+        file_name: name.into(),
+        size,
+        kind: if name.ends_with(".mp4") { MediaKind::Video } else { MediaKind::Photo },
+        taken_at: taken,
+        modified_at: taken,
+        companion_of: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_flow() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let app_dir = tempfile::tempdir().unwrap();
+    let dev_dir = tempfile::tempdir().unwrap();
+    let srv = server_dir.path();
+
+    // Existing PikPak content: a Google Takeout dump in /Camera.
+    let exif_jpeg = pikpak_core::testutil::jpeg_with_exif_date("2019:03:04 05:06:07");
+    write(srv, "Camera/holiday.jpg", &exif_jpeg);
+    write(srv, "Camera/IMG_20250101_101010.jpg", b"jpegish-1");
+    write(srv, "Camera/clip.mp4", &mp4_with_creation(1_600_000_000));
+    write(srv, "Camera/old scan.png", b"\x89PNG\r\n\x1a\nxxxx");
+    write(srv, "Camera/old scan.png.supplemental-metadata.json", br#"{"photoTakenTime":{"timestamp":"1100000000"}}"#);
+    write(srv, "Camera/dup_on_phone.jpg", b"same-bytes-as-phone");
+    write(srv, "Camera/notes.txt", b"not media");
+    // Name clash inside the backup folder with different content.
+    write(srv, "PikPak Photos/Phone Camera/IMG_1.jpg", b"different");
+
+    let url = start_server(srv).await;
+    let platform = Arc::new(FakePlatform { logs: Mutex::new(vec![]) });
+    let engine = Engine::new(app_dir.path().to_string_lossy().into(), "phone-1".into(), 0, platform.clone()).unwrap();
+
+    assert!(!engine.should_run_backup(
+        DeviceConditions { on_wifi: true, charging: true, battery_percent: 100, low_power_mode: false },
+        true
+    )
+    .unwrap());
+    engine
+        .configure_account(AccountConfig { server_url: url, username: "u".into(), password: "p".into() })
+        .unwrap();
+    engine.test_connection().await.unwrap();
+
+    // Root must not be empty or "/".
+    let mut s = engine.settings().unwrap();
+    s.root_name = "/".into();
+    assert!(engine.update_settings(s.clone()).is_err());
+    s.root_name = "PikPak Photos".into();
+    engine.update_settings(s).unwrap();
+
+    engine
+        .set_backup_folder(BackupFolder {
+            local_folder_id: "cam".into(),
+            local_name: "Camera".into(),
+            remote_name: "Phone Camera".into(),
+            enabled: true,
+        })
+        .unwrap();
+    engine
+        .set_backup_folder(BackupFolder {
+            local_folder_id: "dl".into(),
+            local_name: "Download".into(),
+            remote_name: "Download".into(),
+            enabled: false,
+        })
+        .unwrap();
+
+    // Timeline source: the Takeout folder.
+    assert!(engine.add_scan_root("/".into()).is_err());
+    engine.add_scan_root("/Camera".into()).unwrap();
+    let rep = engine.scan_remote().await.unwrap();
+    assert_eq!(rep.media_files, 6, "{rep:?}"); // 5 in Camera + IMG_1.jpg in backup folder
+
+    let resolved = engine.enrich_dates(100).await.unwrap();
+    assert_eq!(resolved, 6);
+    let page = engine.timeline(None, 100).unwrap();
+    let find = |n: &str| page.items.iter().find(|i| i.file_name == n).cloned().unwrap();
+    assert_eq!(find("holiday.jpg").date_source, Some(DateSource::Exif));
+    assert_eq!(find("holiday.jpg").taken_at, 1_551_675_967);
+    assert_eq!(find("IMG_20250101_101010.jpg").date_source, Some(DateSource::FileName));
+    assert_eq!(find("clip.mp4").date_source, Some(DateSource::VideoHeader));
+    assert_eq!(find("clip.mp4").taken_at, 1_600_000_000);
+    assert_eq!(find("old scan.png").date_source, Some(DateSource::TakeoutSidecar));
+    assert_eq!(find("old scan.png").taken_at, 1_100_000_000);
+    assert!(page.items.iter().all(|i| i.badge == Badge::CloudOnly));
+
+    // Device inventory.
+    let a = write(dev_dir.path(), "a.jpg", b"photo-a-bytes");
+    let dup = write(dev_dir.path(), "dup_on_phone.jpg", b"same-bytes-as-phone");
+    let img1 = write(dev_dir.path(), "IMG_1.jpg", b"phone IMG_1 content");
+    let vid = write(dev_dir.path(), "v.mp4", b"video-bytes");
+    let gen = engine.begin_local_sync().unwrap();
+    engine
+        .add_local_assets(
+            "cam".into(),
+            gen,
+            vec![
+                asset("A", "a.jpg", 13, 1_700_000_000),
+                asset("D", "dup_on_phone.jpg", 19, 1_700_000_100),
+                asset("I", "IMG_1.jpg", 19, 1_700_000_200),
+                asset("V", "v.mp4", 11, 1_700_000_300),
+            ],
+        )
+        .unwrap();
+    engine.add_local_assets("dl".into(), gen, vec![asset("X", "x.jpg", 5, 1_700_000_400)]).unwrap();
+    engine.finish_local_sync("cam".into(), gen).unwrap();
+    engine.finish_local_sync("dl".into(), gen).unwrap();
+
+    let st = engine.status().unwrap();
+    assert_eq!(st.backed_up, 1, "Takeout duplicate counts as backed up: {st:?}");
+    assert_eq!(st.pending, 3, "disabled folder not pending: {st:?}");
+    // Video backup off: a video not yet in PikPak leaves the timeline.
+    let mut s = engine.settings().unwrap();
+    s.backup_videos = false;
+    engine.update_settings(s.clone()).unwrap();
+    assert!(engine.timeline(None, 100).unwrap().items.iter().all(|i| i.key != "l:V"));
+    s.backup_videos = true;
+    engine.update_settings(s).unwrap();
+    assert!(engine.timeline(None, 100).unwrap().items.iter().any(|i| i.key == "l:V"));
+
+    // Upload.
+    let tickets = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(tickets.len(), 3);
+    let by_id = |id: &str| tickets.iter().find(|t| t.local_id == id).cloned().unwrap();
+    assert_eq!(by_id("A").remote_path, "/PikPak Photos/Phone Camera/a.jpg");
+    assert_eq!(by_id("I").remote_path, "/PikPak Photos/Phone Camera/IMG_1 (2).jpg");
+    assert_eq!(by_id("A").request.method, "PUT");
+    assert!(by_id("A").request.headers.contains_key("Authorization"));
+    assert_eq!(engine.status().unwrap().uploading, 3);
+
+    for (id, path) in [("A", &a), ("I", &img1)] {
+        let out = engine.execute_upload(by_id(id), path.to_string_lossy().into()).await.unwrap();
+        assert_eq!(out, UploadOutcome::Verified, "{id}");
+    }
+    {
+        // Android path: upload from an open descriptor; caller keeps its fd.
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let mut f = std::fs::File::open(&vid).unwrap();
+        let mut skip = [0u8; 3];
+        f.read_exact(&mut skip).unwrap(); // offset must not matter
+        let out = engine.execute_upload_fd(by_id("V"), f.as_raw_fd()).await.unwrap();
+        assert_eq!(out, UploadOutcome::Verified);
+        drop(f);
+        assert_eq!(std::fs::read(srv.join("PikPak Photos/Phone Camera/v.mp4")).unwrap(), b"video-bytes");
+    }
+    assert_eq!(std::fs::read(srv.join("PikPak Photos/Phone Camera/IMG_1 (2).jpg")).unwrap(), b"phone IMG_1 content");
+    assert_eq!(std::fs::read(srv.join("PikPak Photos/Phone Camera/IMG_1.jpg")).unwrap(), b"different");
+    let _ = dup;
+
+    let st = engine.status().unwrap();
+    assert_eq!((st.pending, st.backed_up, st.uploading), (0, 4, 0), "{st:?}");
+    assert!(engine.next_upload_batch(10).await.unwrap().is_empty());
+
+    // Timeline badges.
+    let page = engine.timeline(None, 100).unwrap();
+    let badge = |k: &str| page.items.iter().find(|i| i.key == k).map(|i| i.badge);
+    assert_eq!(badge("l:A"), Some(Badge::BackedUp));
+    assert_eq!(badge("l:D"), Some(Badge::BackedUp));
+    assert_eq!(badge("l:X"), None, "folder not selected for backup: hidden");
+    // Backed-up videos stay when video backup is turned off.
+    let mut s = engine.settings().unwrap();
+    s.backup_videos = false;
+    engine.update_settings(s.clone()).unwrap();
+    assert_eq!(engine.timeline(None, 100).unwrap().items.iter().find(|i| i.key == "l:V").map(|i| i.badge), Some(Badge::BackedUp));
+    s.backup_videos = true;
+    engine.update_settings(s).unwrap();
+    // Enabling the folder shows its items again.
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "dl".into(), local_name: "Download".into(), remote_name: "Download".into(), enabled: true })
+        .unwrap();
+    assert_eq!(engine.timeline(None, 100).unwrap().items.iter().find(|i| i.key == "l:X").map(|i| i.badge), Some(Badge::NotBackedUp));
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "dl".into(), local_name: "Download".into(), remote_name: "Download".into(), enabled: false })
+        .unwrap();
+    assert_eq!(badge("r:/Camera/holiday.jpg"), Some(Badge::CloudOnly));
+    // Linked remote copies are not shown twice.
+    assert_eq!(badge("r:/PikPak Photos/Phone Camera/a.jpg"), None);
+    assert_eq!(badge("r:/Camera/dup_on_phone.jpg"), None);
+
+    // Paging is stable and complete.
+    let mut all = vec![];
+    let mut cur = None;
+    loop {
+        let p = engine.timeline(cur, 3).unwrap();
+        all.extend(p.items.into_iter().map(|i| i.key));
+        match p.next {
+            Some(n) => cur = Some(n),
+            None => break,
+        }
+    }
+    assert_eq!(all.len(), page.items.len());
+
+    // Free up space re-checks PikPak: a copy removed outside the app since the last scan must
+    // not let the device copy be deleted.
+    std::fs::remove_file(srv.join("PikPak Photos/Phone Camera/IMG_1 (2).jpg")).unwrap();
+    let plan = engine.cleanup_plan().await.unwrap();
+    let mut ids = plan.local_ids.clone();
+    ids.sort();
+    assert_eq!(ids, vec!["A", "D", "V"]);
+    assert_eq!(plan.total_bytes, 13 + 19 + 11);
+    assert_eq!(engine.verify_for_delete(vec!["I".into(), "A".into()]).await.unwrap(), vec!["A".to_string()]);
+    assert_eq!(engine.status().unwrap().pending, 1, "I goes back to pending");
+    let t = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(engine.execute_upload(t[0].clone(), img1.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+    let plan = engine.cleanup_plan().await.unwrap();
+    assert_eq!(plan.local_ids.len(), 4);
+    assert_eq!(plan.total_bytes, 13 + 19 + 19 + 11);
+    assert_eq!(engine.confirm_deleted_locally(vec!["A".into(), "D".into()]).unwrap(), 2);
+    let page = engine.timeline(None, 100).unwrap();
+    assert!(page.items.iter().any(|i| i.key == "r:/PikPak Photos/Phone Camera/a.jpg" && i.badge == Badge::CloudOnly));
+    assert!(page.items.iter().all(|i| i.key != "l:A"));
+
+    // Next device scan no longer reports A/D: they must stay deleted, not reappear as pending.
+    let gen = engine.begin_local_sync().unwrap();
+    engine
+        .add_local_assets(
+            "cam".into(),
+            gen,
+            vec![asset("I", "IMG_1.jpg", 19, 1_700_000_200), asset("V", "v.mp4", 11, 1_700_000_300)],
+        )
+        .unwrap();
+    engine.finish_local_sync("cam".into(), gen).unwrap();
+    assert_eq!(engine.status().unwrap().pending, 0);
+
+    // Thumbnails: photo via download+render, video via streaming request; shared to PikPak.
+    let t = engine.remote_thumbnail("/Camera/holiday.jpg".into()).await.unwrap().unwrap();
+    assert!(std::fs::read(&t).unwrap().starts_with(b"THUMB"));
+    let tv = engine.remote_thumbnail("/Camera/clip.mp4".into()).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(&tv).unwrap(), b"VTHUMB");
+    let thumbs: Vec<_> = std::fs::read_dir(srv.join("PikPak Photos/.pikpak-photos/thumbs")).unwrap().collect();
+    assert_eq!(thumbs.len(), 2);
+
+    // Shared index lets a fresh install skip date/thumbnail work.
+    assert!(engine.push_index().await.unwrap() >= 6);
+    let app2 = tempfile::tempdir().unwrap();
+    let e2 = Engine::new(app2.path().to_string_lossy().into(), "phone-2".into(), 0, platform.clone()).unwrap();
+    e2.configure_account(AccountConfig {
+        server_url: engine.remote_request("/".into()).unwrap().url,
+        username: "u".into(),
+        password: "p".into(),
+    })
+    .unwrap();
+    e2.add_scan_root("/Camera".into()).unwrap();
+    e2.scan_remote().await.unwrap();
+    assert!(e2.pull_index().await.unwrap() >= 6);
+    let p2 = e2.timeline(None, 100).unwrap();
+    let h = p2.items.iter().find(|i| i.file_name == "holiday.jpg").unwrap();
+    assert_eq!((h.taken_at, h.date_source), (1_551_675_967, Some(DateSource::Exif)));
+    let t2 = e2.remote_thumbnail("/Camera/holiday.jpg".into()).await.unwrap().unwrap();
+    assert!(std::fs::read(t2).unwrap().starts_with(b"THUMB"));
+
+    // Delete from PikPak (explicit).
+    assert!(engine.delete_remote(vec!["/".into()]).await.is_err());
+    engine.delete_remote(vec!["/PikPak Photos/Phone Camera/a.jpg".into()]).await.unwrap();
+    assert!(!srv.join("PikPak Photos/Phone Camera/a.jpg").exists());
+    let page = engine.timeline(None, 100).unwrap();
+    assert!(page.items.iter().all(|i| i.key != "r:/PikPak Photos/Phone Camera/a.jpg"));
+
+    // Removing a scan root with '_' must not sweep look-alike paths, nor the backup folder.
+    engine.add_scan_root("/Cam_ra".into()).unwrap();
+    engine.remove_scan_root("/Cam_ra".into()).unwrap();
+    assert!(engine.timeline(None, 100).unwrap().items.iter().any(|i| i.key == "r:/Camera/holiday.jpg"));
+    engine.add_scan_root("/PikPak Photos/Phone Camera".into()).unwrap();
+    engine.remove_scan_root("/PikPak Photos/Phone Camera".into()).unwrap();
+    assert_eq!(engine.status().unwrap().pending, 0);
+
+    // Removed outside the app -> device copy goes back to pending.
+    std::fs::remove_file(srv.join("PikPak Photos/Phone Camera/v.mp4")).unwrap();
+    engine.scan_remote().await.unwrap();
+    assert_eq!(engine.status().unwrap().pending, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduling_rules() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(
+        app_dir.path().to_string_lossy().into(),
+        "d".into(),
+        0,
+        Arc::new(FakePlatform { logs: Mutex::new(vec![]) }),
+    )
+    .unwrap();
+    engine
+        .configure_account(AccountConfig { server_url: "https://example.com".into(), username: "u".into(), password: "p".into() })
+        .unwrap();
+    let c = |wifi, charging, batt, low| DeviceConditions { on_wifi: wifi, charging, battery_percent: batt, low_power_mode: low };
+    assert!(engine.should_run_backup(c(true, false, 80, false), false).unwrap());
+    assert!(!engine.should_run_backup(c(false, true, 80, false), false).unwrap(), "wifi only by default");
+    assert!(!engine.should_run_backup(c(true, false, 10, false), false).unwrap(), "low battery");
+    assert!(engine.should_run_backup(c(true, true, 10, false), false).unwrap(), "charging overrides battery");
+    assert!(!engine.should_run_backup(c(true, false, 80, true), false).unwrap(), "low power mode");
+    assert!(engine.should_run_backup(c(false, false, 5, true), true).unwrap(), "manual always runs");
+    let mut s = engine.settings().unwrap();
+    assert_eq!(s.schedule_time_minutes, 120, "daily at 02:00 by default");
+    assert!(!s.backup_new_media);
+    s.charging_only = true;
+    s.schedule_time_minutes = 23 * 60 + 30;
+    s.backup_new_media = true;
+    engine.update_settings(s).unwrap();
+    let s = engine.settings().unwrap();
+    assert_eq!(s.schedule_time_minutes, 23 * 60 + 30);
+    assert!(s.backup_new_media);
+    assert!(!engine.should_run_backup(c(true, false, 80, false), false).unwrap());
+    assert!(engine.should_run_backup(c(true, true, 5, false), false).unwrap(), "battery limit unused while charging");
+    let mut bad = engine.settings().unwrap();
+    bad.schedule_time_minutes = 24 * 60;
+    assert!(engine.update_settings(bad).is_err());
+}
+
+/// iOS Live Photo: photo + paired video. Both must be in PikPak before the photo can be freed.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_photo_pairs() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let app_dir = tempfile::tempdir().unwrap();
+    let dev_dir = tempfile::tempdir().unwrap();
+    let srv = server_dir.path();
+    // Name clash: the pair must move to "IMG_5 (2).*" together.
+    write(srv, "PikPak Photos/Cam/IMG_5.HEIC", b"someone else's photo");
+
+    let url = start_server(srv).await;
+    let engine = Engine::new(
+        app_dir.path().to_string_lossy().into(),
+        "iphone".into(),
+        0,
+        Arc::new(FakePlatform { logs: Mutex::new(vec![]) }),
+    )
+    .unwrap();
+    engine
+        .configure_account(AccountConfig { server_url: url, username: "u".into(), password: "p".into() })
+        .unwrap();
+    let mut s = engine.settings().unwrap();
+    s.backup_videos = false; // the Live Photo video still goes: it is part of the photo
+    engine.update_settings(s).unwrap();
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "lib".into(), local_name: "All".into(), remote_name: "Cam".into(), enabled: true })
+        .unwrap();
+
+    let heic = write(dev_dir.path(), "IMG_5.HEIC", b"live-photo-still");
+    let mov = write(dev_dir.path(), "IMG_5.MOV", b"live-photo-motion-video");
+    let still = asset("L", "IMG_5.HEIC", 16, 1_700_000_000);
+    let motion = LocalAssetInput {
+        kind: MediaKind::Video,
+        companion_of: Some("L".into()),
+        ..asset("L#live", "IMG_5.MOV", 23, 1_700_000_000)
+    };
+    let gen = engine.begin_local_sync().unwrap();
+    // Companion reported first on purpose: upload order must still put the photo first.
+    engine.add_local_assets("lib".into(), gen, vec![motion.clone(), still.clone()]).unwrap();
+    engine.finish_local_sync("lib".into(), gen).unwrap();
+
+    let st = engine.status().unwrap();
+    assert_eq!(st.total_local, 1, "a Live Photo is one item: {st:?}");
+    let page = engine.timeline(None, 50).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].file_name, "IMG_5.HEIC");
+
+    let tickets = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(tickets.len(), 2);
+    assert_eq!(tickets[0].local_id, "L");
+    assert_eq!(tickets[0].remote_path, "/PikPak Photos/Cam/IMG_5 (2).HEIC");
+    assert_eq!(tickets[1].remote_path, "/PikPak Photos/Cam/IMG_5 (2).MOV", "video follows the photo's name");
+
+    // Only the still uploaded: not safe to free yet, and the item doesn't look backed up.
+    assert_eq!(engine.execute_upload(tickets[0].clone(), heic.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+    engine.mark_upload_failed("L#live".into(), "network".into()).unwrap();
+    assert!(engine.cleanup_plan().await.unwrap().local_ids.is_empty());
+    assert!(engine.verify_for_delete(vec!["L".into()]).await.unwrap().is_empty());
+    assert_eq!(engine.timeline(None, 50).unwrap().items[0].badge, Badge::Failed);
+    let st = engine.status().unwrap();
+    assert_eq!((st.pending, st.failed), (1, 1), "one Live Photo waiting, not two files: {st:?}");
+
+    // Retry the video.
+    let t = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].remote_path, "/PikPak Photos/Cam/IMG_5 (2).MOV");
+    assert_eq!(engine.execute_upload(t[0].clone(), mov.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+    assert_eq!(engine.timeline(None, 50).unwrap().items[0].badge, Badge::BackedUp);
+    let plan = engine.cleanup_plan().await.unwrap();
+    assert_eq!(plan.local_ids, vec!["L".to_string()], "only the photo id; deleting it removes the video too");
+    assert_eq!(plan.total_bytes, 16 + 23, "photo + video are freed");
+
+    // Video removed from PikPak behind our back: blocked again, video re-queued.
+    std::fs::remove_file(srv.join("PikPak Photos/Cam/IMG_5 (2).MOV")).unwrap();
+    assert!(engine.verify_for_delete(vec!["L".into()]).await.unwrap().is_empty());
+    let t = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].remote_path, "/PikPak Photos/Cam/IMG_5 (2).MOV");
+    engine.execute_upload(t[0].clone(), mov.to_string_lossy().into()).await.unwrap();
+    assert_eq!(engine.verify_for_delete(vec!["L".into()]).await.unwrap(), vec!["L".to_string()]);
+
+    // Freed: the timeline shows one PikPak item, not photo + stray video.
+    engine.confirm_deleted_locally(vec!["L".into()]).unwrap();
+    let page = engine.timeline(None, 50).unwrap();
+    let names: Vec<_> = page.items.iter().map(|i| (i.file_name.clone(), i.badge)).collect();
+    assert_eq!(names, vec![("IMG_5 (2).HEIC".to_string(), Badge::CloudOnly)]);
+
+    // Deleting the photo from PikPak takes its video along.
+    engine.delete_remote(vec!["/PikPak Photos/Cam/IMG_5 (2).HEIC".into()]).await.unwrap();
+    assert!(!srv.join("PikPak Photos/Cam/IMG_5 (2).HEIC").exists());
+    assert!(!srv.join("PikPak Photos/Cam/IMG_5 (2).MOV").exists());
+    assert!(srv.join("PikPak Photos/Cam/IMG_5.HEIC").exists(), "unrelated file untouched");
+
+    // Second Live Photo: Live turned off on the phone after backup, so the video leaves the device.
+    let heic6 = write(dev_dir.path(), "IMG_6.HEIC", b"second-still");
+    let mov6 = write(dev_dir.path(), "IMG_6.MOV", b"second-motion");
+    let still6 = asset("M", "IMG_6.HEIC", 12, 1_700_000_100);
+    let motion6 = LocalAssetInput { kind: MediaKind::Video, companion_of: Some("M".into()), ..asset("M#live", "IMG_6.MOV", 13, 1_700_000_100) };
+    let gen = engine.begin_local_sync().unwrap();
+    engine.add_local_assets("lib".into(), gen, vec![still6.clone(), motion6]).unwrap();
+    engine.finish_local_sync("lib".into(), gen).unwrap();
+    for t in engine.next_upload_batch(10).await.unwrap() {
+        let f = if t.local_id == "M" { &heic6 } else { &mov6 };
+        assert_eq!(engine.execute_upload(t, f.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+    }
+    let gen = engine.begin_local_sync().unwrap();
+    engine.add_local_assets("lib".into(), gen, vec![still6]).unwrap();
+    engine.finish_local_sync("lib".into(), gen).unwrap();
+    let plan = engine.cleanup_plan().await.unwrap();
+    assert_eq!(plan.local_ids, vec!["M".to_string()], "a video no longer on the phone doesn't block the photo");
+    assert_eq!(plan.total_bytes, 12);
+    engine.confirm_deleted_locally(vec!["M".into()]).unwrap();
+
+    // The video is then deleted in the PikPak web app; deleting the photo here must still work.
+    std::fs::remove_file(srv.join("PikPak Photos/Cam/IMG_6.MOV")).unwrap();
+    engine.scan_remote().await.unwrap();
+    engine.delete_remote(vec!["/PikPak Photos/Cam/IMG_6.HEIC".into()]).await.unwrap();
+    assert!(!srv.join("PikPak Photos/Cam/IMG_6.HEIC").exists());
+    let names: Vec<_> = engine.timeline(None, 50).unwrap().items.into_iter().map(|i| i.file_name).collect();
+    assert_eq!(names, vec!["IMG_5.HEIC".to_string()], "only the unrelated file is left");
+}

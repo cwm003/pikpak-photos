@@ -1,0 +1,865 @@
+//! The object native apps talk to.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use futures_util::stream::{self, StreamExt};
+use sha1::{Digest, Sha1};
+
+use crate::dates;
+use crate::dav::DavClient;
+use crate::db::{self, state, Db, LocalRow, RemoteRow};
+use crate::error::{CoreError, Result};
+use crate::index::{IndexEntry, IndexFile, VERSION};
+use crate::media::{self, Container};
+use crate::naming;
+use crate::types::*;
+
+/// Services only the host OS can provide. Implemented in Swift / Kotlin.
+#[uniffi::export(with_foreign)]
+pub trait PlatformBridge: Send + Sync {
+    /// Write a JPEG thumbnail (longest side `max_pixels`) of a local photo or video file.
+    fn render_thumbnail(&self, source_path: String, kind: MediaKind, dest_path: String, max_pixels: u32) -> bool;
+    /// Write a JPEG thumbnail of a remote video, streaming it with `request` (HTTP range reads).
+    fn render_remote_video_thumbnail(&self, request: HttpRequest, dest_path: String, max_pixels: u32) -> bool;
+    fn log(&self, message: String);
+}
+
+const THUMB_PX: u32 = 512;
+const MAX_PHOTO_DOWNLOAD_FOR_THUMB: u64 = 80 * 1024 * 1024;
+const HEAD_BYTES: u64 = 256 * 1024;
+
+#[derive(uniffi::Object)]
+pub struct Engine {
+    db: Mutex<Db>,
+    dav: RwLock<Option<DavClient>>,
+    platform: Arc<dyn PlatformBridge>,
+    data_dir: PathBuf,
+    device_id: String,
+    tz_offset: AtomicI32,
+    made_dirs: Mutex<HashSet<String>>,
+    thumb_gate: tokio::sync::Semaphore,
+}
+
+fn sha1_hex(s: &str) -> String {
+    hex::encode(Sha1::digest(s.as_bytes()))
+}
+
+impl Engine {
+    fn db(&self) -> std::sync::MutexGuard<'_, Db> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn dav(&self) -> Result<DavClient> {
+        self.dav
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(CoreError::NotConfigured { msg: "PikPak account not set".into() })
+    }
+
+    fn log(&self, msg: impl Into<String>) {
+        self.platform.log(msg.into());
+    }
+
+    fn root_path(&self) -> Result<String> {
+        let s = self.db().load_settings()?;
+        Ok(format!("/{}", naming::validate_segment(&s.root_name, "Backup folder name")?))
+    }
+
+    fn thumb_cache(&self, key: &str) -> PathBuf {
+        self.data_dir.join("thumbs").join(format!("{key}.jpg"))
+    }
+
+    async fn ensure_dir(&self, dav: &DavClient, dir: &str) -> Result<()> {
+        if self.made_dirs.lock().unwrap().contains(dir) {
+            return Ok(());
+        }
+        dav.mkdir_p(dir).await?;
+        self.made_dirs.lock().unwrap().insert(dir.to_string());
+        Ok(())
+    }
+
+    fn put_request(&self, dav: &DavClient, remote_path: &str) -> HttpRequest {
+        let mut headers = dav.auth_headers();
+        headers.insert("Content-Type".into(), "application/octet-stream".into());
+        HttpRequest { method: "PUT".into(), url: dav.url(remote_path), headers }
+    }
+
+    /// Confirm the upload landed with the right size; retry a little for eventual consistency.
+    async fn verify(&self, local: &LocalRow, remote_path: &str) -> Result<UploadOutcome> {
+        let dav = self.dav()?;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
+            }
+            if let Some(e) = dav.stat(remote_path).await? {
+                if !e.is_dir && e.size == local.size {
+                    let db = self.db();
+                    db.record_backup(local, remote_path, e.modified_at)?;
+                    db.set_local_state(&local.local_id, state::VERIFIED, Some(remote_path), None)?;
+                    return Ok(UploadOutcome::Verified);
+                }
+            }
+        }
+        self.db().set_local_state(
+            &local.local_id,
+            state::FAILED,
+            None,
+            Some("upload not found on PikPak with the expected size"),
+        )?;
+        Ok(UploadOutcome::Failed)
+    }
+
+    async fn upload_open_file(&self, ticket: UploadTicket, f: tokio::fs::File) -> Result<UploadOutcome> {
+        let dav = self.dav()?;
+        let local = self
+            .db()
+            .local(&ticket.local_id)?
+            .ok_or(CoreError::NotFound { path: ticket.local_id.clone() })?;
+        let actual = f.metadata().await?.len();
+        let local = if actual != local.size {
+            // Exported bytes are the truth (e.g. iOS reports an estimated size).
+            self.db().conn.execute(
+                "UPDATE local_assets SET size=?2 WHERE local_id=?1",
+                rusqlite::params![local.local_id, actual as i64],
+            )?;
+            LocalRow { size: actual, ..local }
+        } else {
+            local
+        };
+        if let Err(e) = dav.put_open_file(&ticket.remote_path, f).await {
+            self.db().set_local_state(&ticket.local_id, state::FAILED, None, Some(&e.to_string()))?;
+            self.log(format!("upload {} failed: {e}", ticket.remote_path));
+            return Ok(UploadOutcome::Failed);
+        }
+        self.verify(&local, &ticket.remote_path).await
+    }
+
+    async fn resolve_date(&self, dav: &DavClient, row: &RemoteRow) -> (i64, DateSource) {
+        let tz = self.tz_offset.load(Ordering::Relaxed);
+        if let Some(sc) = &row.sidecar {
+            if let Ok(bytes) = dav.get_bytes(sc).await {
+                if let Some(ts) = dates::from_takeout_json(&bytes) {
+                    return (ts, DateSource::TakeoutSidecar);
+                }
+            }
+        }
+        if let Some(ts) = dates::from_file_name(&row.name, tz) {
+            return (ts, DateSource::FileName);
+        }
+        if let Ok(head) = dav.get_range(&row.path, 0, HEAD_BYTES.min(row.size.max(1))).await {
+            match media::sniff(&head) {
+                Container::IsoBmff => {
+                    let r = dates::from_mp4(row.size, |off, n| {
+                        let dav = dav.clone();
+                        let p = row.path.clone();
+                        async move { dav.get_range(&p, off, n).await }
+                    })
+                    .await;
+                    if let Ok(Some(ts)) = r {
+                        return (ts, DateSource::VideoHeader);
+                    }
+                }
+                Container::Other => {}
+                _ => {
+                    if let Some(ts) = dates::from_exif(&head, tz) {
+                        return (ts, DateSource::Exif);
+                    }
+                }
+            }
+        }
+        (row.mtime.unwrap_or(0), DateSource::ModifiedTime)
+    }
+
+    async fn scan_tree(&self, dav: &DavClient, root: &str, gen: i64, meta: &str, report: &mut ScanReport) -> Result<()> {
+        let mut queue = VecDeque::from([naming::normalize(root)]);
+        while let Some(dir) = queue.pop_front() {
+            report.folders += 1;
+            let entries = match dav.list(&dir).await {
+                Ok(v) => v,
+                Err(CoreError::NotFound { .. }) => continue,
+                Err(e) => return Err(e),
+            };
+            let mut jsons: HashMap<String, String> = HashMap::new();
+            let mut media_in_dir: Vec<String> = vec![];
+            for e in &entries {
+                let name = naming::file_name(&e.path).to_string();
+                if e.is_dir {
+                    if !naming::is_within(&e.path, meta) {
+                        queue.push_back(e.path.clone());
+                    }
+                    continue;
+                }
+                if name.to_ascii_lowercase().ends_with(".json") {
+                    if let Some(m) = dates::takeout_media_name(&name) {
+                        jsons.insert(m, e.path.clone());
+                    }
+                    continue;
+                }
+                let Some(kind) = media::kind_from_name(&name) else { continue };
+                self.db().upsert_remote(&e.path, &name, e.size, e.modified_at, e.etag.as_deref(), kind, "scan", gen)?;
+                media_in_dir.push(name);
+                report.media_files += 1;
+            }
+            if !jsons.is_empty() {
+                let db = self.db();
+                for name in media_in_dir {
+                    let hit = jsons.get(&name).or_else(|| {
+                        // Takeout truncates long names (sidecar name is a prefix of the media name).
+                        jsons.iter().find(|(k, _)| k.len() >= 30 && name.starts_with(k.as_str())).map(|(_, v)| v)
+                    });
+                    if let Some(json) = hit {
+                        db.set_sidecar(&naming::join(&dir, &name), json)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl Engine {
+    /// `data_dir`: app-private writable directory. `device_id`: stable per install.
+    /// `tz_offset_secs`: current UTC offset, used to interpret naive timestamps.
+    #[uniffi::constructor]
+    pub fn new(
+        data_dir: String,
+        device_id: String,
+        tz_offset_secs: i32,
+        platform: Arc<dyn PlatformBridge>,
+    ) -> Result<Arc<Self>> {
+        let dir = PathBuf::from(&data_dir);
+        std::fs::create_dir_all(dir.join("thumbs"))?;
+        std::fs::create_dir_all(dir.join("tmp"))?;
+        let db = Db::open(dir.join("index.sqlite").to_str().unwrap_or("index.sqlite"))?;
+        let id = naming::validate_segment(&device_id, "device id")?;
+        Ok(Arc::new(Engine {
+            db: Mutex::new(db),
+            dav: RwLock::new(None),
+            platform,
+            data_dir: dir,
+            device_id: id,
+            tz_offset: AtomicI32::new(tz_offset_secs),
+            made_dirs: Mutex::new(HashSet::new()),
+            thumb_gate: tokio::sync::Semaphore::new(4),
+        }))
+    }
+
+    pub fn set_timezone_offset(&self, tz_offset_secs: i32) {
+        self.tz_offset.store(tz_offset_secs, Ordering::Relaxed);
+    }
+
+    // ---------- account ----------
+
+    /// Credentials live in Keychain/Keystore on the platform side and are handed in at startup.
+    pub fn configure_account(&self, account: AccountConfig) -> Result<()> {
+        let c = DavClient::new(&account.server_url, &account.username, &account.password)?;
+        *self.dav.write().unwrap() = Some(c);
+        self.made_dirs.lock().unwrap().clear();
+        Ok(())
+    }
+
+    pub fn sign_out(&self) {
+        *self.dav.write().unwrap() = None;
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.dav.read().unwrap().is_some()
+    }
+
+    pub async fn test_connection(&self) -> Result<()> {
+        self.dav()?.propfind("/", 0).await.map(|_| ())
+    }
+
+    // ---------- settings & folders ----------
+
+    pub fn settings(&self) -> Result<Settings> {
+        self.db().load_settings()
+    }
+
+    pub fn update_settings(&self, settings: Settings) -> Result<()> {
+        let mut s = settings;
+        s.root_name = naming::validate_segment(&s.root_name, "Backup folder name")?;
+        s.upload_concurrency = s.upload_concurrency.clamp(1, 6);
+        if s.schedule_time_minutes >= 24 * 60 {
+            return Err(CoreError::Invalid { msg: "Backup time must be within the day".into() });
+        }
+        self.db().save_settings(&s)?;
+        self.made_dirs.lock().unwrap().clear();
+        Ok(())
+    }
+
+    pub fn backup_folders(&self) -> Result<Vec<BackupFolder>> {
+        self.db().list_folders()
+    }
+
+    pub fn set_backup_folder(&self, folder: BackupFolder) -> Result<()> {
+        let mut f = folder;
+        f.remote_name = naming::validate_segment(&f.remote_name, "PikPak folder name")?;
+        self.db().upsert_folder(&f)
+    }
+
+    pub fn remove_backup_folder(&self, local_folder_id: String) -> Result<()> {
+        self.db().remove_folder(&local_folder_id)
+    }
+
+    // ---------- device inventory ----------
+
+    /// Start a full device enumeration. Pass the returned generation to the calls below.
+    pub fn begin_local_sync(&self) -> Result<i64> {
+        self.db().next_local_gen()
+    }
+
+    pub fn add_local_assets(&self, folder_id: String, generation: i64, assets: Vec<LocalAssetInput>) -> Result<()> {
+        self.db().upsert_local_assets(&folder_id, generation, &assets)
+    }
+
+    /// Everything in `folder_id` not reported in this generation has left the device.
+    pub fn finish_local_sync(&self, folder_id: String, generation: i64) -> Result<u64> {
+        let mut db = self.db();
+        let n = db.finish_local_gen(&folder_id, generation)?;
+        db.match_local_to_remote()?;
+        Ok(n)
+    }
+
+    pub fn status(&self) -> Result<BackupStatus> {
+        self.db().status()
+    }
+
+    // ---------- scheduling ----------
+
+    pub fn should_run_backup(&self, conditions: DeviceConditions, manual: bool) -> Result<bool> {
+        if !self.is_configured() {
+            return Ok(false);
+        }
+        let s = self.db().load_settings()?;
+        if manual {
+            return Ok(true);
+        }
+        if !s.schedule_enabled {
+            return Ok(false);
+        }
+        if s.wifi_only && !conditions.on_wifi {
+            return Ok(false);
+        }
+        if s.charging_only && !conditions.charging {
+            return Ok(false);
+        }
+        if !conditions.charging
+            && (conditions.low_power_mode || conditions.battery_percent < s.min_battery_percent)
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    // ---------- upload ----------
+
+    /// Reserve up to `limit` pending assets, create their PikPak folders, and return tickets.
+    /// Assets already present on PikPak (same path and size) are marked backed up and skipped.
+    pub async fn next_upload_batch(&self, limit: u32) -> Result<Vec<UploadTicket>> {
+        let dav = self.dav()?;
+        let root = self.root_path()?;
+        let (rows, folders) = {
+            let db = self.db();
+            let s = db.load_settings()?;
+            let folders: HashMap<String, BackupFolder> =
+                db.list_folders()?.into_iter().map(|f| (f.local_folder_id.clone(), f)).collect();
+            (db.pending_uploads(limit, s.backup_videos)?, folders)
+        };
+        let mut out = vec![];
+        for row in rows {
+            let Some(folder) = folders.get(&row.folder_id) else { continue };
+            let dir = naming::join(&root, &folder.remote_name);
+            if let Err(e) = self.ensure_dir(&dav, &dir).await {
+                self.log(format!("mkdir {dir}: {e}"));
+                return Err(e);
+            }
+            // A Live Photo's video takes the photo's PikPak name (IMG_1 (2).HEIC + IMG_1 (2).MOV).
+            let base_name = companion_name(&self.db(), &row)?.unwrap_or_else(|| row.name.clone());
+            let mut n = 1u32;
+            let target = loop {
+                let name = if n == 1 { base_name.clone() } else { naming::with_suffix(&base_name, n) };
+                let candidate = naming::join(&dir, &name);
+                n += 1;
+                if self.db().path_reserved(&candidate, &row.local_id)? {
+                    continue;
+                }
+                match dav.stat(&candidate).await? {
+                    None => break Some(candidate),
+                    Some(e) if !e.is_dir && e.size == row.size => {
+                        // Already there (reinstall, or an earlier run lost its state).
+                        let db = self.db();
+                        db.record_backup(&row, &candidate, e.modified_at)?;
+                        db.set_local_state(&row.local_id, state::VERIFIED, Some(&candidate), None)?;
+                        break None;
+                    }
+                    Some(_) => continue,
+                }
+            };
+            let Some(remote_path) = target else { continue };
+            self.db().set_local_state(&row.local_id, state::UPLOADING, Some(&remote_path), None)?;
+            out.push(UploadTicket {
+                local_id: row.local_id.clone(),
+                file_name: row.name.clone(),
+                request: self.put_request(&dav, &remote_path),
+                remote_path,
+                size: row.size,
+                kind: row.kind,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upload `file_path` (exported by the platform) for `ticket`, then verify.
+    pub async fn execute_upload(&self, ticket: UploadTicket, file_path: String) -> Result<UploadOutcome> {
+        let f = match tokio::fs::File::open(&file_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                self.db().set_local_state(&ticket.local_id, state::FAILED, None, Some(&e.to_string()))?;
+                return Ok(UploadOutcome::Failed);
+            }
+        };
+        self.upload_open_file(ticket, f).await
+    }
+
+    /// Upload from an open file descriptor (Android `ParcelFileDescriptor`). The fd is duplicated;
+    /// the caller keeps ownership and closes its own copy.
+    #[cfg(unix)]
+    pub async fn execute_upload_fd(&self, ticket: UploadTicket, fd: i32) -> Result<UploadOutcome> {
+        use std::os::fd::BorrowedFd;
+        if fd < 0 {
+            return Err(CoreError::Invalid { msg: "bad file descriptor".into() });
+        }
+        // SAFETY: the caller guarantees `fd` is open for the duration of this call; we dup it.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let f = std::fs::File::from(owned);
+        use std::io::Seek;
+        let mut f = f;
+        f.seek(std::io::SeekFrom::Start(0))?;
+        self.upload_open_file(ticket, tokio::fs::File::from_std(f)).await
+    }
+
+    /// For uploads the platform ran itself (iOS background URLSession).
+    pub async fn complete_external_upload(&self, local_id: String, http_status: u16, uploaded_size: u64) -> Result<UploadOutcome> {
+        let Some(mut local) = self.db().local(&local_id)? else {
+            return Err(CoreError::NotFound { path: local_id });
+        };
+        let Some(remote_path) = local.remote_path.clone() else {
+            return Err(CoreError::Invalid { msg: "no upload in progress".into() });
+        };
+        if !(200..300).contains(&http_status) {
+            self.db().set_local_state(&local_id, state::FAILED, None, Some(&format!("HTTP {http_status}")))?;
+            return Ok(UploadOutcome::Failed);
+        }
+        if uploaded_size > 0 && uploaded_size != local.size {
+            self.db().conn.execute(
+                "UPDATE local_assets SET size=?2 WHERE local_id=?1",
+                rusqlite::params![local_id, uploaded_size as i64],
+            )?;
+            local.size = uploaded_size;
+        }
+        self.verify(&local, &remote_path).await
+    }
+
+    pub fn mark_upload_failed(&self, local_id: String, message: String) -> Result<()> {
+        self.db().set_local_state(&local_id, state::FAILED, None, Some(&message))
+    }
+
+    /// Call at app start when the platform knows no transfer is still running.
+    pub fn reset_stale_uploads(&self) -> Result<u64> {
+        self.db().reset_stale_uploads()
+    }
+
+    // ---------- free up space / delete ----------
+
+    /// Device items confirmed on PikPak *right now* with matching size. Safe to delete from the device.
+    pub async fn cleanup_plan(&self) -> Result<CleanupPlan> {
+        let candidates = self.db().cleanup_candidates()?;
+        let ok = self.verify_for_delete(candidates.local_ids).await?;
+        let mut total = 0;
+        {
+            let db = self.db();
+            for id in &ok {
+                if let Some(l) = db.local(id)? {
+                    total += l.size;
+                }
+                // Freeing a Live Photo also frees its video.
+                total += db.companions(id)?.iter().filter(|c| c.state != state::DELETED_LOCAL).map(|c| c.size).sum::<u64>();
+            }
+        }
+        Ok(CleanupPlan { local_ids: ok, total_bytes: total })
+    }
+
+    /// Re-check on PikPak (one listing per folder) that each item's copy still exists with the same
+    /// size. Returns only those ids; the rest go back to "not backed up". Call right before any
+    /// delete from the device.
+    pub async fn verify_for_delete(&self, local_ids: Vec<String>) -> Result<Vec<String>> {
+        let dav = self.dav()?;
+        let mut by_dir: HashMap<String, Vec<LocalRow>> = HashMap::new();
+        // Deleting a device asset also deletes its companions (a Live Photo's video), so every
+        // companion must be safely in PikPak too.
+        let mut needs: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let db = self.db();
+            for id in &local_ids {
+                let Some(main) = db.local(id)? else { continue };
+                let companions = db.companions(id)?;
+                let mut all_ids = vec![];
+                let mut eligible = true;
+                // A companion no longer on the device (Live turned off, edited) can't be deleted with
+                // the photo, so it doesn't need to be in PikPak.
+                let companions = companions.into_iter().filter(|c| c.state != state::DELETED_LOCAL);
+                for l in std::iter::once(main).chain(companions) {
+                    all_ids.push(l.local_id.clone());
+                    if (l.state == state::VERIFIED || l.state == state::MATCHED) && l.remote_path.is_some() {
+                        let dir = naming::parent(l.remote_path.as_deref().unwrap());
+                        by_dir.entry(dir).or_default().push(l);
+                    } else {
+                        eligible = false;
+                    }
+                }
+                if eligible {
+                    needs.insert(id.clone(), all_ids);
+                }
+            }
+        }
+        let mut ok = vec![];
+        let mut gone = vec![];
+        for (dir, rows) in by_dir {
+            let listing: HashMap<String, u64> = match dav.list(&dir).await {
+                Ok(v) => v.into_iter().filter(|e| !e.is_dir).map(|e| (e.path, e.size)).collect(),
+                Err(CoreError::NotFound { .. }) => HashMap::new(),
+                Err(e) => return Err(e),
+            };
+            for l in rows {
+                let rp = l.remote_path.clone().unwrap();
+                if listing.get(&rp) == Some(&l.size) {
+                    ok.push(l.local_id);
+                } else {
+                    gone.push((l.local_id, rp));
+                }
+            }
+        }
+        if !gone.is_empty() {
+            let mut db = self.db();
+            db.revert_missing(&gone)?;
+            self.log(format!("{} backed-up items no longer in PikPak; will upload again", gone.len()));
+        }
+        // Keep caller's order; an asset passes only if it and all its companions passed.
+        let set: HashSet<&String> = ok.iter().collect();
+        Ok(local_ids
+            .iter()
+            .filter(|i| needs.get(*i).is_some_and(|all| all.iter().all(|x| set.contains(x))))
+            .cloned()
+            .collect())
+    }
+
+    /// The platform deleted these from the device (after the system confirmation).
+    pub fn confirm_deleted_locally(&self, local_ids: Vec<String>) -> Result<u64> {
+        self.db().mark_deleted_locally(&local_ids)
+    }
+
+    /// Permanently remove items from PikPak (explicit user action).
+    pub async fn delete_remote(&self, paths: Vec<String>) -> Result<()> {
+        let dav = self.dav()?;
+        // Validate everything before deleting anything.
+        let mut targets: Vec<String> = vec![];
+        {
+            let db = self.db();
+            for p in paths {
+                let p = naming::normalize(&p);
+                if p == "/" || db.remote(&p)?.is_none() {
+                    return Err(CoreError::Invalid { msg: format!("refusing to delete {p}: not a known media file") });
+                }
+                // A Live Photo's video goes with its photo; skip it if it is already gone from PikPak.
+                let companions = db.companion_remote_paths(&p)?;
+                targets.push(p);
+                for c in companions {
+                    if db.remote(&c)?.is_some() {
+                        targets.push(c);
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        targets.retain(|p| seen.insert(p.clone()));
+        let mut done = vec![];
+        let mut failure = None;
+        for p in targets {
+            match dav.delete(&p).await {
+                Ok(()) => done.push(p),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        // Record what was deleted even if a later delete failed.
+        self.db().forget_remote(&done)?;
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    // ---------- PikPak library (timeline sources) ----------
+
+    pub fn scan_roots(&self) -> Result<Vec<ScanRoot>> {
+        self.db().scan_roots()
+    }
+
+    pub fn add_scan_root(&self, path: String) -> Result<()> {
+        let p = naming::normalize(&path);
+        if p == "/" {
+            return Err(CoreError::Invalid { msg: "pick a folder, not the PikPak root".into() });
+        }
+        self.db().set_scan_root(&p, true)
+    }
+
+    pub fn remove_scan_root(&self, path: String) -> Result<()> {
+        let p = naming::normalize(&path);
+        let root = self.root_path()?;
+        let mut db = self.db();
+        db.remove_scan_root(&p)?;
+        // Still covered by the backup folder or another enabled root: keep its items.
+        let covered = naming::is_within(&p, &root)
+            || db.scan_roots()?.iter().any(|r| r.enabled && naming::is_within(&p, &r.path));
+        if !covered {
+            let g = db.next_scan_gen()?;
+            db.sweep_remote(&p, g)?;
+        }
+        Ok(())
+    }
+
+    /// Folder browser for picking scan roots.
+    pub async fn list_remote_dir(&self, path: String) -> Result<Vec<RemoteEntry>> {
+        let mut v: Vec<RemoteEntry> = self
+            .dav()?
+            .list(&path)
+            .await?
+            .into_iter()
+            .filter(|e| !naming::file_name(&e.path).starts_with(".pikpak-photos"))
+            .map(|e| RemoteEntry {
+                name: naming::file_name(&e.path).to_string(),
+                path: e.path,
+                is_dir: e.is_dir,
+                size: e.size,
+                modified_at: e.modified_at,
+            })
+            .collect();
+        v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        Ok(v)
+    }
+
+    /// Crawl the backup root and every enabled scan root. Cheap: listing only, no downloads.
+    pub async fn scan_remote(&self) -> Result<ScanReport> {
+        let dav = self.dav()?;
+        let root = self.root_path()?;
+        let meta = naming::meta_dir(&root);
+        let mut roots: Vec<String> = vec![root.clone()];
+        for r in self.db().scan_roots()? {
+            if r.enabled && !roots.iter().any(|x| naming::is_within(&r.path, x)) {
+                roots.push(r.path);
+            }
+        }
+        let gen = self.db().next_scan_gen()?;
+        let mut report = ScanReport { folders: 0, media_files: 0, removed: 0, matched_local: 0 };
+        for r in &roots {
+            match dav.stat(r).await? {
+                Some(e) if e.is_dir => {}
+                _ => continue, // missing root: leave existing rows alone
+            }
+            self.scan_tree(&dav, r, gen, &meta, &mut report).await?;
+            let mut db = self.db();
+            report.removed += db.sweep_remote(r, gen)?;
+            db.touch_scan_root(r)?;
+        }
+        report.matched_local = self.db().match_local_to_remote()?;
+        Ok(report)
+    }
+
+    /// Resolve capture dates for up to `limit` PikPak items. Returns how many were resolved.
+    pub async fn enrich_dates(&self, limit: u32) -> Result<u32> {
+        let dav = self.dav()?;
+        let rows = self.db().needs_date(limit)?;
+        let results: Vec<(String, i64, DateSource)> = stream::iter(rows)
+            .map(|row| {
+                let dav = dav.clone();
+                async move {
+                    let (ts, src) = self.resolve_date(&dav, &row).await;
+                    (row.path, ts, src)
+                }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let db = self.db();
+        for (p, ts, src) in &results {
+            db.set_remote_date(p, *ts, *src)?;
+        }
+        Ok(results.len() as u32)
+    }
+
+    /// Local JPEG path of a PikPak item's thumbnail, generating and caching it if needed.
+    pub async fn remote_thumbnail(&self, path: String) -> Result<Option<String>> {
+        let row = match self.db().remote(&path)? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let key = sha1_hex(&format!("{}|{}", row.path, row.size));
+        let cache = self.thumb_cache(&key);
+        if cache.exists() {
+            return Ok(Some(cache.to_string_lossy().into()));
+        }
+        let _permit = self.thumb_gate.acquire().await.map_err(|e| CoreError::Io { msg: e.to_string() })?;
+        if cache.exists() {
+            return Ok(Some(cache.to_string_lossy().into()));
+        }
+        let dav = self.dav()?;
+        let root = self.root_path()?;
+        let thumbs_dir = naming::join(&naming::meta_dir(&root), "thumbs");
+        let remote_thumb = naming::join(&thumbs_dir, &format!("{key}.jpg"));
+
+        if row.thumb_key.as_deref() == Some(key.as_str()) {
+            if let Ok(bytes) = dav.get_bytes(&remote_thumb).await {
+                if !bytes.is_empty() {
+                    tokio::fs::write(&cache, bytes).await?;
+                    return Ok(Some(cache.to_string_lossy().into()));
+                }
+            }
+        }
+
+        let dest = cache.to_string_lossy().to_string();
+        let ok = match row.kind {
+            MediaKind::Photo => {
+                if row.size > MAX_PHOTO_DOWNLOAD_FOR_THUMB {
+                    false
+                } else {
+                    let src = self.data_dir.join("tmp").join(format!("{key}.src"));
+                    dav.download(&row.path, &src).await?;
+                    let platform = self.platform.clone();
+                    let (s, d) = (src.to_string_lossy().to_string(), dest.clone());
+                    let ok = tokio::task::spawn_blocking(move || {
+                        platform.render_thumbnail(s, MediaKind::Photo, d, THUMB_PX)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let _ = tokio::fs::remove_file(&src).await;
+                    ok
+                }
+            }
+            MediaKind::Video => {
+                let mut headers = dav.auth_headers();
+                headers.insert("Accept".into(), "*/*".into());
+                let req = HttpRequest { method: "GET".into(), url: dav.url(&row.path), headers };
+                let platform = self.platform.clone();
+                let d = dest.clone();
+                tokio::task::spawn_blocking(move || platform.render_remote_video_thumbnail(req, d, THUMB_PX))
+                    .await
+                    .unwrap_or(false)
+            }
+        };
+        if !ok || !cache.exists() {
+            return Ok(None);
+        }
+        // Share it so other installs skip the download.
+        let bytes = tokio::fs::read(&cache).await?;
+        if self.ensure_dir(&dav, &thumbs_dir).await.is_ok() && dav.put_bytes(&remote_thumb, bytes).await.is_ok() {
+            self.db().set_remote_thumb(&row.path, &key)?;
+        }
+        Ok(Some(dest))
+    }
+
+    /// Authenticated request for viewing/streaming a PikPak item in a native player.
+    pub fn remote_request(&self, path: String) -> Result<HttpRequest> {
+        let dav = self.dav()?;
+        Ok(HttpRequest { method: "GET".into(), url: dav.url(&path), headers: dav.auth_headers() })
+    }
+
+    pub async fn download_remote(&self, path: String, dest_path: String) -> Result<u64> {
+        self.dav()?.download(&path, Path::new(&dest_path)).await
+    }
+
+    // ---------- shared metadata index ----------
+
+    /// Publish this device's resolved dates/thumbnails to PikPak.
+    pub async fn push_index(&self) -> Result<u32> {
+        let dav = self.dav()?;
+        let root = self.root_path()?;
+        let rows = self.db().remote_rows_for_index()?;
+        let entries: Vec<IndexEntry> = rows
+            .into_iter()
+            .map(|r| IndexEntry {
+                p: r.path,
+                s: r.size,
+                t: r.taken_at,
+                ds: r.date_source.map(|d| d.as_str().to_string()),
+                th: r.thumb_key,
+            })
+            .collect();
+        let n = entries.len() as u32;
+        let file = IndexFile { version: VERSION, device_id: self.device_id.clone(), updated_at: db::now(), entries };
+        let dir = naming::join(&naming::meta_dir(&root), "index");
+        self.ensure_dir(&dav, &dir).await?;
+        dav.put_bytes(&naming::join(&dir, &format!("{}.json", self.device_id)), serde_json::to_vec(&file)?)
+            .await?;
+        Ok(n)
+    }
+
+    /// Merge every device's index into local rows (only fills gaps for files we have scanned).
+    pub async fn pull_index(&self) -> Result<u32> {
+        let dav = self.dav()?;
+        let root = self.root_path()?;
+        let dir = naming::join(&naming::meta_dir(&root), "index");
+        let files = match dav.list(&dir).await {
+            Ok(v) => v,
+            Err(CoreError::NotFound { .. }) => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut merged = 0;
+        for f in files.into_iter().filter(|f| !f.is_dir && f.path.ends_with(".json")) {
+            let bytes = match dav.get_bytes(&f.path).await {
+                Ok(b) => b,
+                Err(e) => {
+                    self.log(format!("index {}: {e}", f.path));
+                    continue;
+                }
+            };
+            let Ok(idx) = serde_json::from_slice::<IndexFile>(&bytes) else { continue };
+            let db = self.db();
+            for e in &idx.entries {
+                if db.merge_index_entry(e)? {
+                    merged += 1;
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    // ---------- timeline ----------
+
+    pub fn timeline(&self, cursor: Option<TimelineCursor>, limit: u32) -> Result<TimelinePage> {
+        let db = self.db();
+        let videos = db.load_settings()?.backup_videos;
+        db.timeline(cursor.as_ref(), limit.clamp(1, 2000), videos)
+    }
+}
+
+/// For a companion file: the main asset's PikPak file name with the companion's extension.
+fn companion_name(db: &Db, row: &LocalRow) -> Result<Option<String>> {
+    let Some(main_id) = &row.companion_of else { return Ok(None) };
+    let Some(main) = db.local(main_id)? else { return Ok(None) };
+    let Some(main_path) = main.remote_path else { return Ok(None) };
+    let main_name = naming::file_name(&main_path);
+    let stem = main_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(main_name);
+    Ok(Some(match row.name.rsplit_once('.') {
+        Some((_, ext)) => format!("{stem}.{ext}"),
+        None => stem.to_string(),
+    }))
+}

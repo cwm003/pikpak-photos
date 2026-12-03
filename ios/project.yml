@@ -1,0 +1,46 @@
+name: PikPakPhotos
+options:
+  bundleIdPrefix: app.pikpakphotos
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  PikPakPhotos:
+    type: application
+    platform: iOS
+    sources:
+      - path: PikPakPhotos
+      - path: Generated/pikpak_core.swift
+    dependencies:
+      - framework: Generated/PikPakCore.xcframework
+        embed: false
+    preBuildScripts:
+      - name: Build Rust core
+        script: |
+          if [ ! -f "$SRCROOT/Generated/pikpak_core.swift" ]; then
+            "$SRCROOT/../scripts/build-ios.sh"
+          fi
+        basedOnDependencyAnalysis: false
+    info:
+      path: PikPakPhotos/Info.plist
+      properties:
+        CFBundleDisplayName: PikPak Photos
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSPhotoLibraryUsageDescription: PikPak Photos backs up your photos and videos to your PikPak account.
+        UIBackgroundModes: [fetch, processing]
+        BGTaskSchedulerPermittedIdentifiers:
+          - app.pikpakphotos.backup
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.pikpakphotos
+        OTHER_LDFLAGS: ["-lc++"]
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
