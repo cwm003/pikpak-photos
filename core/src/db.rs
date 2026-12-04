@@ -43,12 +43,14 @@ CREATE TABLE IF NOT EXISTS local_assets(
   attempts INTEGER NOT NULL DEFAULT 0,
   seen_gen INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
-  companion_of TEXT
+  companion_of TEXT,
+  motion_offset INTEGER
 );
 CREATE INDEX IF NOT EXISTS la_state ON local_assets(state);
 CREATE INDEX IF NOT EXISTS la_taken ON local_assets(taken_at);
 CREATE INDEX IF NOT EXISTS la_name_size ON local_assets(name COLLATE NOCASE, size);
 CREATE INDEX IF NOT EXISTS la_folder ON local_assets(folder_id);
+CREATE INDEX IF NOT EXISTS la_remote_path ON local_assets(remote_path);
 CREATE TABLE IF NOT EXISTS remote_items(
   path TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -63,7 +65,11 @@ CREATE TABLE IF NOT EXISTS remote_items(
   local_id TEXT,
   sidecar TEXT,
   scan_gen INTEGER NOT NULL DEFAULT 0,
-  date_tries INTEGER NOT NULL DEFAULT 0
+  date_tries INTEGER NOT NULL DEFAULT 0,
+  paired_to TEXT,
+  pair_src TEXT,
+  motion_offset INTEGER,
+  duration_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS ri_name_size ON remote_items(name COLLATE NOCASE, size);
 CREATE INDEX IF NOT EXISTS ri_taken ON remote_items(taken_at);
@@ -112,6 +118,12 @@ pub struct RemoteRow {
     pub date_source: Option<DateSource>,
     pub thumb_key: Option<String>,
     pub sidecar: Option<String>,
+    pub paired_to: Option<String>,
+    /// `explicit` (recorded by an upload) or `inferred` (matched by name and time).
+    pub pair_src: Option<String>,
+    /// Byte offset of the embedded video in a Motion Photo; -1 means checked, none.
+    pub motion_offset: Option<i64>,
+    pub duration_ms: Option<u64>,
 }
 
 fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteRow> {
@@ -125,9 +137,13 @@ fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteRow> {
         date_source: r.get::<_, Option<String>>(6)?.and_then(|s| DateSource::parse(&s)),
         thumb_key: r.get(7)?,
         sidecar: r.get(8)?,
+        paired_to: r.get(9)?,
+        pair_src: r.get(10)?,
+        motion_offset: r.get(11)?,
+        duration_ms: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
     })
 }
-const REMOTE_COLS: &str = "path, name, size, mtime, kind, taken_at, date_source, thumb_key, sidecar";
+const REMOTE_COLS: &str = "path, name, size, mtime, kind, taken_at, date_source, thumb_key, sidecar, paired_to, pair_src, motion_offset, duration_ms";
 
 fn local_from_row(r: &rusqlite::Row) -> rusqlite::Result<LocalRow> {
     Ok(LocalRow {
@@ -171,7 +187,30 @@ impl Db {
         if !has_date_tries {
             conn.execute_batch("ALTER TABLE remote_items ADD COLUMN date_tries INTEGER NOT NULL DEFAULT 0;")?;
         }
-        let db = Db { conn };
+        let has_pairs: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('remote_items') WHERE name='paired_to'")?
+            .exists([])?;
+        if !has_pairs {
+            conn.execute_batch(
+                "ALTER TABLE remote_items ADD COLUMN paired_to TEXT;
+                 ALTER TABLE remote_items ADD COLUMN pair_src TEXT;
+                 ALTER TABLE remote_items ADD COLUMN motion_offset INTEGER;
+                 ALTER TABLE remote_items ADD COLUMN duration_ms INTEGER;",
+            )?;
+        }
+        let has_local_motion: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('local_assets') WHERE name='motion_offset'")?
+            .exists([])?;
+        if !has_local_motion {
+            conn.execute_batch("ALTER TABLE local_assets ADD COLUMN motion_offset INTEGER;")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS ri_paired ON remote_items(paired_to);",
+        )?;
+        let mut db = Db { conn };
+        if !has_pairs {
+            db.backfill_explicit_pairs()?;
+        }
         // Items that fell back to the modified time get another look whenever the date rules
         // improve (rev 2: failed reads were stored as mtime; rev 3: Buddhist Era file names).
         let rev = db.get_setting("date_rules")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
@@ -220,6 +259,7 @@ impl Db {
             upload_concurrency: get("upload_concurrency")?
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(d.upload_concurrency),
+            motion_autoplay: b(get("motion_autoplay")?, d.motion_autoplay),
         })
     }
 
@@ -234,6 +274,7 @@ impl Db {
         self.set_setting("backup_new_media", bs(s.backup_new_media))?;
         self.set_setting("backup_videos", bs(s.backup_videos))?;
         self.set_setting("upload_concurrency", &s.upload_concurrency.to_string())?;
+        self.set_setting("motion_autoplay", bs(s.motion_autoplay))?;
         Ok(())
     }
 
@@ -372,6 +413,31 @@ impl Db {
         )?;
         let rows = st.query_map([main_remote_path], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record explicit pairs: PikPak videos that were uploaded as the companion of a backed-up
+    /// photo whose own PikPak copy is indexed. Returns the number of rows paired.
+    pub fn backfill_explicit_pairs(&mut self) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0u64;
+        {
+            let mut sel = tx.prepare(
+                "SELECT c.remote_path, m.remote_path FROM local_assets c
+                 JOIN local_assets m ON m.local_id=c.companion_of
+                 JOIN remote_items rm ON rm.path=m.remote_path
+                 JOIN remote_items rv ON rv.path=c.remote_path
+                 WHERE c.companion_of IS NOT NULL AND c.state IN ('verified','matched','deleted_local')
+                   AND rv.kind='video'",
+            )?;
+            let pairs: Vec<(String, String)> =
+                sel.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let mut upd = tx.prepare("UPDATE remote_items SET paired_to=?2, pair_src='explicit' WHERE path=?1")?;
+            for (video, still) in pairs {
+                n += upd.execute(params![video, still])? as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     pub fn local(&self, local_id: &str) -> Result<Option<LocalRow>> {
@@ -529,6 +595,10 @@ impl Db {
                taken_at = CASE WHEN remote_items.size=excluded.size THEN remote_items.taken_at ELSE NULL END,
                date_source = CASE WHEN remote_items.size=excluded.size THEN remote_items.date_source ELSE NULL END,
                thumb_key = CASE WHEN remote_items.size=excluded.size THEN remote_items.thumb_key ELSE NULL END,
+               motion_offset = CASE WHEN remote_items.size=excluded.size THEN remote_items.motion_offset ELSE NULL END,
+               duration_ms = CASE WHEN remote_items.size=excluded.size THEN remote_items.duration_ms ELSE NULL END,
+               paired_to = CASE WHEN remote_items.size=excluded.size THEN remote_items.paired_to ELSE NULL END,
+               pair_src = CASE WHEN remote_items.size=excluded.size THEN remote_items.pair_src ELSE NULL END,
                size=excluded.size, mtime=excluded.mtime, etag=excluded.etag, scan_gen=excluded.scan_gen,
                date_tries=0",
             params![path, name, size as i64, mtime, etag, kind.as_str(), origin, scan_gen],
@@ -772,6 +842,7 @@ impl Db {
                     taken_at: r.get(6)?,
                     date_source: r.get::<_, Option<String>>(7)?.and_then(|s| DateSource::parse(&s)),
                     badge,
+                    motion: false,
                 })
             },
         )?;
@@ -812,6 +883,70 @@ mod tests {
         // Opening again is a no-op.
         drop(db);
         Db::open(path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn upgrades_database_without_motion_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE local_assets(local_id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, name TEXT NOT NULL,
+                   size INTEGER NOT NULL, kind TEXT NOT NULL, taken_at INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+                   state TEXT NOT NULL DEFAULT 'pending', remote_path TEXT, error TEXT,
+                   attempts INTEGER NOT NULL DEFAULT 0, seen_gen INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+                   companion_of TEXT);
+                 CREATE TABLE remote_items(path TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER,
+                   etag TEXT, kind TEXT NOT NULL, taken_at INTEGER, date_source TEXT, thumb_key TEXT, origin TEXT NOT NULL,
+                   local_id TEXT, sidecar TEXT, scan_gen INTEGER NOT NULL DEFAULT 0, date_tries INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO local_assets(local_id, folder_id, name, size, kind, taken_at, modified_at, state, remote_path, updated_at, companion_of)
+                   VALUES('L','f','IMG_1.HEIC',10,'photo',1,1,'verified','/r/Cam/IMG_1.HEIC',1,NULL),
+                         ('L#live','f','IMG_1.MOV',20,'video',1,1,'verified','/r/Cam/IMG_1.MOV',1,'L');
+                 INSERT INTO remote_items(path, name, size, kind, origin)
+                   VALUES('/r/Cam/IMG_1.HEIC','IMG_1.HEIC',10,'photo','backup'),
+                         ('/r/Cam/IMG_1.MOV','IMG_1.MOV',20,'video','backup');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let mov = db.remote("/r/Cam/IMG_1.MOV").unwrap().unwrap();
+        assert_eq!(mov.paired_to.as_deref(), Some("/r/Cam/IMG_1.HEIC"));
+        assert_eq!(mov.pair_src.as_deref(), Some("explicit"));
+        let heic = db.remote("/r/Cam/IMG_1.HEIC").unwrap().unwrap();
+        assert_eq!(heic.paired_to, None);
+        // Opening again is a no-op.
+        drop(db);
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(db.remote("/r/Cam/IMG_1.MOV").unwrap().unwrap().pair_src.as_deref(), Some("explicit"));
+    }
+
+    #[test]
+    fn settings_motion_autoplay_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.load_settings().unwrap().motion_autoplay);
+        let mut s = db.load_settings().unwrap();
+        s.motion_autoplay = false;
+        db.save_settings(&s).unwrap();
+        assert!(!db.load_settings().unwrap().motion_autoplay);
+    }
+
+    #[test]
+    fn size_change_clears_motion_metadata() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_remote("/a.mov", "a.mov", 5, Some(1), None, MediaKind::Video, "scan", 1).unwrap();
+        db.conn
+            .execute(
+                "UPDATE remote_items SET motion_offset=7, duration_ms=1000, paired_to='/a.heic', pair_src='inferred' WHERE path='/a.mov'",
+                [],
+            )
+            .unwrap();
+        db.upsert_remote("/a.mov", "a.mov", 5, Some(2), None, MediaKind::Video, "scan", 2).unwrap();
+        let r = db.remote("/a.mov").unwrap().unwrap();
+        assert_eq!((r.motion_offset, r.duration_ms, r.paired_to.as_deref()), (Some(7), Some(1000), Some("/a.heic")));
+        db.upsert_remote("/a.mov", "a.mov", 6, Some(2), None, MediaKind::Video, "scan", 3).unwrap();
+        let r = db.remote("/a.mov").unwrap().unwrap();
+        assert_eq!((r.motion_offset, r.duration_ms, r.paired_to, r.pair_src), (None, None, None, None));
     }
 
     fn remote_date(db: &Db, path: &str) -> (Option<i64>, Option<String>) {

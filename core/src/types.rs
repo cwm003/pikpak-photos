@@ -79,6 +79,8 @@ pub struct Settings {
     pub backup_new_media: bool,
     pub backup_videos: bool,
     pub upload_concurrency: u8,
+    /// Play a Live/Motion Photo's video once when it opens.
+    pub motion_autoplay: bool,
 }
 
 impl Default for Settings {
@@ -93,6 +95,7 @@ impl Default for Settings {
             backup_new_media: false,
             backup_videos: true,
             upload_concurrency: 2,
+            motion_autoplay: true,
         }
     }
 }
@@ -195,6 +198,8 @@ pub struct TimelineItem {
     pub taken_at: i64,
     pub date_source: Option<DateSource>,
     pub badge: Badge,
+    /// Live/Motion Photo: a paired or embedded video exists.
+    pub motion: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

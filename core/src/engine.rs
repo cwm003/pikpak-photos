@@ -38,6 +38,7 @@ pub struct Engine {
     dav: RwLock<Option<DavClient>>,
     platform: Arc<dyn PlatformBridge>,
     data_dir: PathBuf,
+    cache_dir: Mutex<PathBuf>,
     device_id: String,
     tz_offset: AtomicI32,
     made_dirs: Mutex<HashSet<String>>,
@@ -68,6 +69,11 @@ impl Engine {
     fn root_path(&self) -> Result<String> {
         let s = self.db().load_settings()?;
         Ok(format!("/{}", naming::validate_segment(&s.root_name, "Backup folder name")?))
+    }
+
+    #[allow(dead_code)] // used by the viewer caches in later tasks
+    fn cache_dir(&self) -> PathBuf {
+        self.cache_dir.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn thumb_cache(&self, key: &str) -> PathBuf {
@@ -261,12 +267,21 @@ impl Engine {
             db: Mutex::new(db),
             dav: RwLock::new(None),
             platform,
+            cache_dir: Mutex::new(dir.join("cache")),
             data_dir: dir,
             device_id: id,
             tz_offset: AtomicI32::new(tz_offset_secs),
             made_dirs: Mutex::new(HashSet::new()),
             thumb_gate: tokio::sync::Semaphore::new(4),
         }))
+    }
+
+    /// Where viewer caches live. Platforms pass their OS cache directory.
+    pub fn set_cache_dir(&self, path: String) -> Result<()> {
+        let p = PathBuf::from(path);
+        std::fs::create_dir_all(&p)?;
+        *self.cache_dir.lock().unwrap_or_else(|e| e.into_inner()) = p;
+        Ok(())
     }
 
     pub fn set_timezone_offset(&self, tz_offset_secs: i32) {
