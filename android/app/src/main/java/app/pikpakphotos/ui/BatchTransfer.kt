@@ -120,3 +120,36 @@ class BatchTransfer {
         return results.toList()
     }
 }
+
+/**
+ * Per-share staging under `<cacheDir>/core/share/<id>/`, so files handed to the share sheet
+ * survive the core's pruning of `view/`. Pure JVM.
+ */
+class ShareStaging(val dir: File) {
+    /** Hard-links [src] as [name] (copy if linking fails); a clash gets " (2)", " (3)"... before the extension. */
+    @Synchronized
+    fun stage(src: File, name: String): File {
+        dir.mkdirs()
+        val base = name.substringBeforeLast('.', name)
+        val ext = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+        var dest = File(dir, name)
+        var n = 2
+        while (dest.exists()) dest = File(dir, "$base ($n)$ext").also { n++ }
+        try {
+            java.nio.file.Files.createLink(dest.toPath(), src.toPath())
+        } catch (e: Exception) {
+            src.copyTo(dest, overwrite = false)
+        }
+        return dest
+    }
+
+    fun delete() { dir.deleteRecursively() }
+
+    companion object {
+        /** A fresh staging dir under [root]; every other share dir there is removed first. */
+        fun begin(root: File): ShareStaging {
+            root.listFiles()?.forEach { it.deleteRecursively() }
+            return ShareStaging(File(root, System.currentTimeMillis().toString() + "-" + (0..9999).random()))
+        }
+    }
+}

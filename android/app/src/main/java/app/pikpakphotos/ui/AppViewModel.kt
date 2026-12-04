@@ -248,10 +248,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val batch = BatchTransfer()
             val needsDownload = items.any { it.localId == null }
             if (needsDownload) _transfer.value = TransferUi("Preparing ${items.size} to share", batch)
+            val staging = withContext(Dispatchers.IO) { ShareStaging.begin(File(ctx.cacheDir, "core/share")) }
             val results = try {
                 withContext(Dispatchers.IO) {
-                    batch.run(items) { item -> shareUri(item) }
+                    batch.run(items) { item -> shareUri(item, staging) }
                 }
+            } catch (e: Throwable) {
+                staging.delete()
+                throw e
             } finally {
                 _transfer.value = null
             }
@@ -259,7 +263,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val failure = results.firstNotNullOfOrNull { it?.exceptionOrNull() }
             if (failure != null) _ui.update { it.copy(message = "Could not prepare ${results.count { r -> r?.isFailure == true }} item(s): ${failure.message}") }
             // Cancelled: share nothing rather than a surprising subset.
-            if (uris.isEmpty() || results.any { it == null }) return@launch
+            if (uris.isEmpty() || results.any { it == null }) { staging.delete(); return@launch }
+            if (items.any { it.localId == null } && staging.dir.listFiles().orEmpty().size < items.count { it.localId == null }) {
+                staging.delete()
+                _ui.update { it.copy(message = "Could not share: some files are no longer available") }
+                return@launch
+            }
             val kinds = items.map { it.kind }.toSet()
             val mime = when {
                 items.size == 1 -> mimeOf(items[0].fileName, items[0].kind)
@@ -281,10 +290,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Phone items are shared from MediaStore directly; PikPak items from the core cache via FileProvider. */
-    private suspend fun shareUri(item: TimelineItem): Uri =
+    /** Phone items are shared from MediaStore directly; PikPak items are staged (hard link) so view/ pruning can't delete them. */
+    private suspend fun shareUri(item: TimelineItem, staging: ShareStaging): Uri =
         item.localId?.let { DeviceMedia.uriFor(it) }
-            ?: FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", File(engine.remoteOriginal(item.remotePath!!)))
+            ?: FileProvider.getUriForFile(
+                ctx, "${ctx.packageName}.files",
+                staging.stage(File(engine.remoteOriginal(item.remotePath!!)), item.fileName),
+            )
 
     fun consumeMessage() = _ui.update { it.copy(message = null) }
 
