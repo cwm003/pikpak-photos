@@ -20,7 +20,15 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.filled.MotionPhotosOff
+import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +95,8 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
     }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val settings = vm.ui.collectAsStateWithLifecycle().value.settings
+    val motionAutoplay = settings?.motionAutoplay ?: true
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
@@ -98,6 +108,7 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
             MediaPage(
                 items[page],
                 active = page == pager.currentPage,
+                autoplay = motionAutoplay,
                 onZoomChanged = { if (page == pager.currentPage) zoomed = it },
             )
         }
@@ -110,6 +121,15 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
                         DateFormat.getDateTimeInstance().format(Date(current.takenAt * 1000)) + " · " + badgeLabel(current.badge),
                         color = Color.White.copy(alpha = 0.7f),
                     )
+                }
+                if (current.kind != MediaKind.VIDEO) {
+                    IconButton(onClick = { settings?.let { vm.saveSettings(it.copy(motionAutoplay = !motionAutoplay)) } }) {
+                        Icon(
+                            if (motionAutoplay) Icons.Filled.MotionPhotosOn else Icons.Filled.MotionPhotosOff,
+                            if (motionAutoplay) "Motion on" else "Motion off",
+                            tint = Color.White,
+                        )
+                    }
                 }
                 BadgeIcon(current.badge, Modifier.padding(12.dp))
             }
@@ -164,21 +184,60 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
 }
 
 @Composable
-private fun MediaPage(item: TimelineItem, active: Boolean, onZoomChanged: (Boolean) -> Unit) {
+private fun MediaPage(item: TimelineItem, active: Boolean, autoplay: Boolean, onZoomChanged: (Boolean) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val motionPossible = item.kind != MediaKind.VIDEO &&
+        (item.localId != null || (item.motion && item.remotePath != null))
+    var motionFile by remember(item.key) { mutableStateOf<File?>(null) }
+    var playToken by remember(item.key) { mutableIntStateOf(0) }
+    var fetch by remember(item.key) { mutableStateOf<Job?>(null) }
+
+    /** Plays once: now if the clip is on disk, otherwise when the single in-flight fetch finishes. */
+    fun playMotion() {
+        if (!motionPossible) return
+        if (motionFile != null) { playToken++; return }
+        if (fetch?.isActive == true) return
+        fetch = scope.launch {
+            val f = withContext(Dispatchers.IO) { fetchMotion(ctx, item) }
+            if (f != null) { motionFile = f; playToken++ }
+        }
+    }
+    val playLatest by rememberUpdatedState(::playMotion)
+
+    LaunchedEffect(item.key, active, autoplay) {
+        if (active && autoplay) playLatest() else if (!active) fetch?.cancel()
+    }
+    DisposableEffect(item.key) { onDispose { fetch?.cancel() } }
+
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         when {
             item.kind == MediaKind.VIDEO && active -> VideoPlayer(item)
             item.kind == MediaKind.VIDEO -> Thumbnail(item, Modifier.fillMaxSize(), ContentScale.Fit)
             item.localId != null -> key(item.key) {
-                ZoomablePhoto(DeviceMedia.uriFor(item.localId!!), onZoomChanged, onLongPress = {})
+                ZoomablePhoto(DeviceMedia.uriFor(item.localId!!), onZoomChanged, onLongPress = { if (active) playLatest() })
             }
-            else -> RemotePhoto(item, onZoomChanged)
+            else -> RemotePhoto(item, onZoomChanged, onLongPress = { if (active) playLatest() })
         }
+        if (active) MotionOverlay(motionFile, playToken)
     }
 }
 
+/** Core call for the page's motion clip; null when the photo has none or the fetch failed. */
+private suspend fun fetchMotion(ctx: android.content.Context, item: TimelineItem): File? {
+    val path = item.localId?.let { id ->
+        val pfd = DeviceMedia.openOriginal(ctx, id) ?: return null
+        try {
+            runCatching { Core.get.motionVideoFd(id, pfd.fd) }.getOrNull()
+        } finally {
+            runCatching { pfd.close() }
+        }
+    } ?: item.remotePath?.takeIf { item.motion }?.let { runCatching { Core.get.motionVideo(it) }.getOrNull() }
+    return path?.let(::File)?.takeIf { it.exists() }
+}
+
 @Composable
-private fun RemotePhoto(item: TimelineItem, onZoomChanged: (Boolean) -> Unit) {
+private fun RemotePhoto(item: TimelineItem, onZoomChanged: (Boolean) -> Unit, onLongPress: () -> Unit) {
     val path = item.remotePath ?: return
     val file by produceState<File?>(null, path) {
         value = runCatching { Core.get.remoteOriginal(path) }.getOrNull()?.let(::File)?.takeIf { it.exists() }
@@ -188,7 +247,7 @@ private fun RemotePhoto(item: TimelineItem, onZoomChanged: (Boolean) -> Unit) {
         Thumbnail(item, Modifier.fillMaxSize(), ContentScale.Fit)
         CircularProgressIndicator()
     } else {
-        key(item.key) { ZoomablePhoto(f, onZoomChanged, onLongPress = {}) }
+        key(item.key) { ZoomablePhoto(f, onZoomChanged, onLongPress) }
     }
 }
 

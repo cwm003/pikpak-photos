@@ -51,6 +51,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudDone
@@ -248,6 +249,9 @@ private fun MediaCell(item: TimelineItem, selecting: Boolean, selected: Boolean,
         Thumbnail(item, Modifier.fillMaxSize())
         if (item.kind == MediaKind.VIDEO) {
             Icon(Icons.Filled.PlayCircle, null, Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp), tint = Color.White)
+        }
+        if (item.motion && item.kind != MediaKind.VIDEO) {
+            Icon(Icons.Filled.MotionPhotosOn, null, Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp), tint = Color.White)
         }
         BadgeIcon(item.badge, Modifier.align(Alignment.BottomEnd).padding(4.dp))
         if (selected) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)))
