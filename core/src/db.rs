@@ -408,6 +408,20 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// PikPak videos that belong to the still at `still_path`: Live Photo companions it was uploaded
+    /// with, plus indexed videos paired to it (explicitly or by inference).
+    pub fn paired_videos(&self, still_path: &str) -> Result<Vec<String>> {
+        let mut out = self.companion_remote_paths(still_path)?;
+        let mut st = self.conn.prepare("SELECT path FROM remote_items WHERE paired_to=?1")?;
+        for p in st.query_map([still_path], |r| r.get::<_, String>(0))? {
+            let p = p?;
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
     /// PikPak paths of companion files (Live Photo videos) uploaded for the assets at `paths`.
     pub fn companion_remote_paths(&self, main_remote_path: &str) -> Result<Vec<String>> {
         let mut st = self.conn.prepare(
@@ -489,11 +503,21 @@ impl Db {
 
     /// The app uploaded `video_path` as the Live Photo video of the still at `still_path`.
     pub fn set_explicit_pair(&self, video_path: &str, still_path: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE remote_items SET paired_to=?2, pair_src='explicit'
              WHERE path=?1 AND kind='video' AND EXISTS (SELECT 1 FROM remote_items WHERE path=?2)",
             params![video_path, still_path],
         )?;
+        if n > 0 {
+            // A still never has an inferred and an explicit video at once.
+            tx.execute(
+                "UPDATE remote_items SET paired_to=NULL, pair_src=NULL
+                 WHERE paired_to=?2 AND pair_src='inferred' AND path!=?1",
+                params![video_path, still_path],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -889,7 +913,7 @@ impl Db {
             None => (i64::MAX, String::new()),
         };
         let mut st = self.conn.prepare(
-            "SELECT key, local_id, remote_path, name, kind, size, taken_at, date_source, badge FROM (
+            "SELECT key, local_id, remote_path, name, kind, size, taken_at, date_source, badge, motion FROM (
                SELECT 'l:'||local_id AS key, local_id, remote_path, name, kind, size, taken_at,
                  'device' AS date_source,
                  CASE COALESCE(
@@ -898,13 +922,20 @@ impl Db {
                       ORDER BY c.state='uploading' DESC, c.state='failed' DESC LIMIT 1),
                      m.state)
                    WHEN 'verified' THEN 'backed_up' WHEN 'matched' THEN 'backed_up'
-                   WHEN 'uploading' THEN 'uploading' WHEN 'failed' THEN 'failed' ELSE 'not' END AS badge
+                   WHEN 'uploading' THEN 'uploading' WHEN 'failed' THEN 'failed' ELSE 'not' END AS badge,
+                 (EXISTS (SELECT 1 FROM local_assets c WHERE c.companion_of=m.local_id AND c.state!='deleted_local')
+                  OR COALESCE(m.motion_offset,-1)>=0
+                  OR EXISTS (SELECT 1 FROM remote_items r WHERE r.path=m.remote_path
+                       AND (COALESCE(r.motion_offset,-1)>=0
+                            OR EXISTS (SELECT 1 FROM remote_items v WHERE v.paired_to=r.path)))) AS motion
                FROM local_assets m WHERE state!='deleted_local' AND companion_of IS NULL
                  AND (state IN ('verified','matched','uploading')
                    OR ((?4=1 OR kind='photo') AND EXISTS
                      (SELECT 1 FROM backup_folders f WHERE f.local_folder_id=m.folder_id AND f.enabled=1)))
                UNION ALL
-               SELECT 'r:'||path, NULL, path, name, kind, size, COALESCE(taken_at, mtime, 0), date_source, 'cloud'
+               SELECT 'r:'||path, NULL, path, name, kind, size, COALESCE(taken_at, mtime, 0), date_source, 'cloud',
+                 (COALESCE(motion_offset,-1)>=0
+                  OR EXISTS (SELECT 1 FROM remote_items v WHERE v.paired_to=remote_items.path)) AS motion
                FROM remote_items WHERE local_id IS NULL AND paired_to IS NULL
                  AND path NOT IN (SELECT remote_path FROM local_assets WHERE companion_of IS NOT NULL AND remote_path IS NOT NULL)
              ) WHERE taken_at < ?1 OR (taken_at = ?1 AND key < ?2)
@@ -930,7 +961,7 @@ impl Db {
                     taken_at: r.get(6)?,
                     date_source: r.get::<_, Option<String>>(7)?.and_then(|s| DateSource::parse(&s)),
                     badge,
-                    motion: false,
+                    motion: r.get::<_, i64>(9)? != 0,
                 })
             },
         )?;
@@ -1210,6 +1241,20 @@ mod tests {
         db.conn.execute("DELETE FROM remote_items WHERE path='/t/Camera/IMG_1.HEIC'", []).unwrap();
         db.pair_remote(None).unwrap();
         assert_eq!(pair_of(&db, "/r/Cam/IMG_1.MOV"), (None, None));
+    }
+
+    #[test]
+    fn explicit_pair_releases_inferred_on_same_still() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = 1_700_000_000;
+        add(&db, "/t/Camera/IMG_1.HEIC", MediaKind::Photo, t, DateSource::Exif);
+        add(&db, "/t/Camera/IMG_1.MOV", MediaKind::Video, t, DateSource::VideoHeader);
+        add(&db, "/r/Cam/IMG_1.MOV", MediaKind::Video, t, DateSource::Device);
+        assert_eq!(db.pair_remote(None).unwrap(), 1);
+        assert_eq!(db.paired_videos("/t/Camera/IMG_1.HEIC").unwrap(), ["/t/Camera/IMG_1.MOV"]);
+        db.set_explicit_pair("/r/Cam/IMG_1.MOV", "/t/Camera/IMG_1.HEIC").unwrap();
+        assert_eq!(pair_of(&db, "/t/Camera/IMG_1.MOV"), (None, None));
+        assert_eq!(db.paired_videos("/t/Camera/IMG_1.HEIC").unwrap(), ["/r/Cam/IMG_1.MOV"]);
     }
 
     #[test]

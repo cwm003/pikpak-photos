@@ -662,7 +662,7 @@ impl Engine {
                     return Err(CoreError::Invalid { msg: format!("refusing to delete {p}: not a known media file") });
                 }
                 // A Live Photo's video goes with its photo; skip it if it is already gone from PikPak.
-                let companions = db.companion_remote_paths(&p)?;
+                let companions = db.paired_videos(&p)?;
                 targets.push(p);
                 for c in companions {
                     if db.remote(&c)?.is_some() {

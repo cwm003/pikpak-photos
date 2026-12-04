@@ -451,6 +451,7 @@ async fn live_photo_pairs() {
     assert!(engine.cleanup_plan().await.unwrap().local_ids.is_empty());
     assert!(engine.verify_for_delete(vec!["L".into()]).await.unwrap().is_empty());
     assert_eq!(engine.timeline(None, 50).unwrap().items[0].badge, Badge::Failed);
+    assert!(engine.timeline(None, 50).unwrap().items[0].motion);
     let st = engine.status().unwrap();
     assert_eq!((st.pending, st.failed), (1, 1), "one Live Photo waiting, not two files: {st:?}");
 
@@ -553,10 +554,23 @@ async fn takeout_live_pair_hidden_and_clip_kept() {
 
     assert_eq!(engine.enrich_dates(100).await.unwrap(), 4);
     assert_eq!(names(), ["IMG_1234.HEIC", "IMG_1234.MOV", "IMG_9.HEIC"]);
+    let motion_of = |n: &str| engine.timeline(None, 100).unwrap().items.into_iter().find(|i| i.file_name == n).unwrap().motion;
+    assert!(motion_of("IMG_9.HEIC"));
+    assert!(!motion_of("IMG_1234.HEIC"));
 
     // A rescan recomputes the same pairs.
     engine.scan_remote().await.unwrap();
     assert_eq!(names(), ["IMG_1234.HEIC", "IMG_1234.MOV", "IMG_9.HEIC"]);
+    assert!(motion_of("IMG_9.HEIC"));
+
+    // Deleting the photo with a same-named but unpaired clip leaves the clip alone.
+    engine.delete_remote(vec!["/Takeout/Camera/IMG_1234.HEIC".into()]).await.unwrap();
+    assert!(srv.join("Takeout/Camera/IMG_1234.MOV").exists());
+    assert!(!srv.join("Takeout/Camera/IMG_1234.HEIC").exists());
+    // A paired video goes with its photo.
+    engine.delete_remote(vec!["/Takeout/Camera/IMG_9.HEIC".into()]).await.unwrap();
+    assert!(!srv.join("Takeout/Camera/IMG_9.MP4").exists());
+    assert!(!srv.join("Takeout/Camera/IMG_9.HEIC").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
