@@ -266,7 +266,7 @@ private fun MediaCell(item: TimelineItem, selecting: Boolean, selected: Boolean,
     }
 }
 
-/** Bottom bar in selection mode. Save and Share are present but disabled until they are wired up. */
+/** Bottom bar in selection mode. */
 @Composable
 fun SelectionBar(vm: AppViewModel, items: List<TimelineItem>, clear: () -> Unit) {
     val scope = rememberCoroutineScope()
@@ -283,8 +283,14 @@ fun SelectionBar(vm: AppViewModel, items: List<TimelineItem>, clear: () -> Unit)
                 }
             }
             BarButton(Icons.Outlined.CloudOff, "Delete from PikPak", c.deletable.size) { confirmDelete = true }
-            BarButton(Icons.Outlined.Download, "Save", c.savable.size, enabled = false) {}
-            BarButton(Icons.Outlined.Share, "Share", c.shareable.size, enabled = false) {}
+            BarButton(Icons.Outlined.Download, "Save", c.savable.size) {
+                vm.saveItems(c.savable)
+                clear()
+            }
+            BarButton(Icons.Outlined.Share, "Share", c.shareable.size) {
+                vm.shareItems(c.shareable)
+                clear()
+            }
         }
     }
 

@@ -1,6 +1,11 @@
 package app.pikpakphotos.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.pikpakphotos.backup.BackupRunner
@@ -22,11 +27,18 @@ import uniffi.pikpak_core.AccountConfig
 import uniffi.pikpak_core.BackupFolder
 import uniffi.pikpak_core.BackupStatus
 import uniffi.pikpak_core.CleanupPlan
+import uniffi.pikpak_core.MediaKind
 import uniffi.pikpak_core.RemoteEntry
 import uniffi.pikpak_core.ScanRoot
 import uniffi.pikpak_core.Settings
 import uniffi.pikpak_core.TimelineCursor
 import uniffi.pikpak_core.TimelineItem
+
+/** A running Save or Share download; the dialog shows [batch] progress and its Cancel button. */
+data class TransferUi(val title: String, val batch: BatchTransfer)
+
+/** Share needs more than [SHARE_CONFIRM_BYTES] of PikPak files downloaded first. */
+data class ShareConfirm(val items: List<TimelineItem>, val bytes: Long)
 
 data class FolderRow(val device: DeviceFolder, val backup: BackupFolder?)
 
@@ -51,6 +63,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui
     val backup = BackupRunner.progress
+
+    private val _transfer = MutableStateFlow<TransferUi?>(null)
+    val transfer: StateFlow<TransferUi?> = _transfer
+    private val _shareConfirm = MutableStateFlow<ShareConfirm?>(null)
+    val shareConfirm: StateFlow<ShareConfirm?> = _shareConfirm
+    /** Chooser intent ready to launch; the UI starts it and calls [consumeShareIntent]. */
+    private val _shareIntent = MutableStateFlow<Intent?>(null)
+    val shareIntent: StateFlow<Intent?> = _shareIntent
 
     private var cursor: TimelineCursor? = null
     private var loadingMore = false
@@ -174,6 +194,97 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshStatus()
         reloadTimeline()
     }
+
+    // ---------- save / share ----------
+
+    /** Downloads cloud-only items and saves them to Pictures/PikPak Photos; a device sync then marks them Backed up. */
+    fun saveItems(items: List<TimelineItem>) {
+        val todo = items.filter { it.remotePath != null }
+        if (todo.isEmpty() || _transfer.value != null) return
+        viewModelScope.launch {
+            val batch = BatchTransfer()
+            _transfer.value = TransferUi("Saving ${todo.size} to this phone", batch)
+            val results = try {
+                withContext(Dispatchers.IO) {
+                    batch.run(todo) { item ->
+                        saveToDevice(ctx, File(engine.remoteOriginal(item.remotePath!!)), item.fileName, item.kind)
+                    }
+                }
+            } finally {
+                _transfer.value = null
+            }
+            val saved = results.count { it?.isSuccess == true }
+            val failure = results.firstNotNullOfOrNull { it?.exceptionOrNull() }
+            val msg = when {
+                saved > 0 && failure != null -> "Saved $saved, ${results.count { it?.isFailure == true }} failed: ${failure.message}"
+                saved > 0 -> "Saved $saved"
+                failure != null -> "Could not save: ${failure.message}"
+                else -> null
+            }
+            _ui.update { it.copy(message = msg ?: it.message) }
+            if (saved > 0) refreshAll()
+        }
+    }
+
+    /** Asks first when the PikPak-only items to download exceed 500 MB. */
+    fun shareItems(items: List<TimelineItem>) {
+        if (items.isEmpty() || _transfer.value != null) return
+        val bytes = items.filter { it.localId == null }.sumOf { it.size.toLong() }
+        if (bytes > SHARE_CONFIRM_BYTES) _shareConfirm.value = ShareConfirm(items, bytes) else startShare(items)
+    }
+
+    fun confirmShare() {
+        val c = _shareConfirm.value ?: return
+        _shareConfirm.value = null
+        startShare(c.items)
+    }
+
+    fun dismissShareConfirm() { _shareConfirm.value = null }
+
+    fun consumeShareIntent() { _shareIntent.value = null }
+
+    private fun startShare(items: List<TimelineItem>) {
+        viewModelScope.launch {
+            val batch = BatchTransfer()
+            val needsDownload = items.any { it.localId == null }
+            if (needsDownload) _transfer.value = TransferUi("Preparing ${items.size} to share", batch)
+            val results = try {
+                withContext(Dispatchers.IO) {
+                    batch.run(items) { item -> shareUri(item) }
+                }
+            } finally {
+                _transfer.value = null
+            }
+            val uris = results.mapNotNull { it?.getOrNull() }
+            val failure = results.firstNotNullOfOrNull { it?.exceptionOrNull() }
+            if (failure != null) _ui.update { it.copy(message = "Could not prepare ${results.count { r -> r?.isFailure == true }} item(s): ${failure.message}") }
+            // Cancelled: share nothing rather than a surprising subset.
+            if (uris.isEmpty() || results.any { it == null }) return@launch
+            val kinds = items.map { it.kind }.toSet()
+            val mime = when {
+                items.size == 1 -> mimeOf(items[0].fileName, items[0].kind)
+                kinds == setOf(MediaKind.PHOTO) -> "image/*"
+                kinds == setOf(MediaKind.VIDEO) -> "video/*"
+                else -> "*/*"
+            }
+            val send = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                if (uris.size == 1) putExtra(Intent.EXTRA_STREAM, uris[0])
+                else putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                clipData = ClipData.newRawUri(null, uris[0]).also { c -> uris.drop(1).forEach { c.addItem(ClipData.Item(it)) } }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            _shareIntent.value = Intent.createChooser(send, null).apply {
+                clipData = send.clipData
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+    }
+
+    /** Phone items are shared from MediaStore directly; PikPak items from the core cache via FileProvider. */
+    private suspend fun shareUri(item: TimelineItem): Uri =
+        item.localId?.let { DeviceMedia.uriFor(it) }
+            ?: FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", File(engine.remoteOriginal(item.remotePath!!)))
 
     fun consumeMessage() = _ui.update { it.copy(message = null) }
 

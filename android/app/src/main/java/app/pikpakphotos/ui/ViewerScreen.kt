@@ -30,6 +30,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -130,6 +132,14 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
                             tint = Color.White,
                         )
                     }
+                }
+                if (current.badge == Badge.CLOUD_ONLY) {
+                    IconButton(onClick = { vm.saveItems(listOf(current)) }) {
+                        Icon(Icons.Outlined.Download, "Save to device", tint = Color.White)
+                    }
+                }
+                IconButton(onClick = { vm.shareItems(listOf(current)) }) {
+                    Icon(Icons.Outlined.Share, "Share", tint = Color.White)
                 }
                 BadgeIcon(current.badge, Modifier.padding(12.dp))
             }

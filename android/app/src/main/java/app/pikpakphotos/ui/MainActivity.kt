@@ -95,6 +95,7 @@ fun AppRoot(vm: AppViewModel) {
     LaunchedEffect(ui.items) { if (selection.keys.isNotEmpty()) selection = selection.prune(ui.items) }
     val selectedItems = remember(selection.keys, ui.items) { ui.items.filter { it.key in selection.keys } }
 
+    TransferHost(vm)
     viewing?.let { index ->
         ViewerScreen(vm, ui.items, index, onClose = { last ->
             viewing = null
