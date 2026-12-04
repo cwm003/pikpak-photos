@@ -71,6 +71,9 @@ CREATE INDEX IF NOT EXISTS ri_local ON remote_items(local_id);
 CREATE TABLE IF NOT EXISTS scan_roots(path TEXT PRIMARY KEY, enabled INTEGER NOT NULL, last_scan INTEGER);
 "#;
 
+/// Bump when date resolution can find dates it missed before.
+const DATE_RULES_REV: i64 = 3;
+
 /// Failed date reads per item before it waits for the next PikPak scan.
 const MAX_DATE_TRIES: i64 = 3;
 
@@ -169,11 +172,12 @@ impl Db {
             conn.execute_batch("ALTER TABLE remote_items ADD COLUMN date_tries INTEGER NOT NULL DEFAULT 0;")?;
         }
         let db = Db { conn };
-        // Older versions stored the modified time whenever a date read failed (even a network
-        // error) and never retried, so cloud items sorted by upload time. Re-resolve them once.
-        if db.get_setting("dates_v2")?.is_none() {
+        // Items that fell back to the modified time get another look whenever the date rules
+        // improve (rev 2: failed reads were stored as mtime; rev 3: Buddhist Era file names).
+        let rev = db.get_setting("date_rules")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        if rev < DATE_RULES_REV {
             db.conn.execute("UPDATE remote_items SET taken_at=NULL, date_source=NULL WHERE date_source='mtime'", [])?;
-            db.set_setting("dates_v2", "1")?;
+            db.set_setting("date_rules", &DATE_RULES_REV.to_string())?;
         }
         Ok(db)
     }
@@ -824,7 +828,7 @@ mod tests {
         let path = dir.path().join("old.db");
         {
             let db = Db::open(path.to_str().unwrap()).unwrap();
-            db.conn.execute("DELETE FROM settings WHERE key='dates_v2'", []).unwrap();
+            db.conn.execute("DELETE FROM settings WHERE key='date_rules'", []).unwrap();
             db.upsert_remote("/a.jpg", "a.jpg", 1, Some(5), None, MediaKind::Photo, "scan", 1).unwrap();
             db.set_remote_date("/a.jpg", 5, DateSource::ModifiedTime).unwrap();
             db.upsert_remote("/b.jpg", "b.jpg", 1, Some(5), None, MediaKind::Photo, "scan", 1).unwrap();

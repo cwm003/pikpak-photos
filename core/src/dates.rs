@@ -19,8 +19,15 @@ fn naive_to_utc(dt: NaiveDateTime, tz_offset_secs: i32) -> i64 {
     dt.and_utc().timestamp() - tz_offset_secs as i64
 }
 
+/// Thai Buddhist Era years run 543 ahead of the Common Era (2567 BE = 2024 CE).
+const BE_OFFSET: i32 = 543;
+
 fn ymdhms(y: &str, mo: &str, d: &str, h: &str, mi: &str, s: &str) -> Option<NaiveDateTime> {
-    NaiveDate::from_ymd_opt(y.parse().ok()?, mo.parse().ok()?, d.parse().ok()?)?.and_hms_opt(
+    let mut year: i32 = y.parse().ok()?;
+    if year >= 2500 {
+        year -= BE_OFFSET;
+    }
+    NaiveDate::from_ymd_opt(year, mo.parse().ok()?, d.parse().ok()?)?.and_hms_opt(
         h.parse().ok()?,
         mi.parse().ok()?,
         s.parse().ok()?,
@@ -28,18 +35,18 @@ fn ymdhms(y: &str, mo: &str, d: &str, h: &str, mi: &str, s: &str) -> Option<Naiv
 }
 
 static RE_COMPACT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(\d{2})(\d{2})[_\-T ]?(\d{2})(\d{2})(\d{2})").unwrap()
+    Regex::new(r"(?:^|[^0-9])((?:19|20|25)\d{2})(\d{2})(\d{2})[_\-T ]?(\d{2})(\d{2})(\d{2})").unwrap()
 });
 static RE_DASHED: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"((?:19|20)\d{2})-(\d{2})-(\d{2})(?:[ _\-T]|\s+at\s+)(\d{2})[.\-:](\d{2})[.\-:](\d{2})",
+        r"((?:19|20|25)\d{2})-(\d{2})-(\d{2})(?:[ _\-T]|\s+at\s+)(\d{2})[.\-:](\d{2})[.\-:](\d{2})",
     )
     .unwrap()
 });
 static RE_EPOCH_MS: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?:^|[^0-9])(1[0-9]{12})(?:[^0-9]|$)").unwrap());
 static RE_DATE_ONLY: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})-?(\d{2})-?(\d{2})(?:[^0-9]|$)").unwrap());
+    Lazy::new(|| Regex::new(r"(?:^|[^0-9])((?:19|20|25)\d{2})-?(\d{2})-?(\d{2})(?:[^0-9]|$)").unwrap());
 
 /// Date encoded in a camera/app file name.
 pub fn from_file_name(name: &str, tz_offset_secs: i32) -> Option<i64> {
@@ -241,6 +248,9 @@ mod tests {
         // Camera clip names without a year must not produce garbage.
         assert_eq!(from_file_name("A001_10061803_C235.mp4", 0), None);
         assert_eq!(from_file_name("IMG_1234.HEIC", 0), None);
+        // Thai Buddhist Era years (CE + 543), as Thai-locale phones and apps name files.
+        assert_eq!(from_file_name("25671231_142918_809.jpg", 0), Some(utc(2024, 12, 31, 14, 29, 18)));
+        assert_eq!(from_file_name("IMG-25680115-WA0001.jpg", 0), Some(utc(2025, 1, 15, 12, 0, 0)));
     }
 
     #[test]
