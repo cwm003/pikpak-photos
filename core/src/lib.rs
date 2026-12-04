@@ -9,6 +9,7 @@ pub mod engine;
 pub mod error;
 pub mod index;
 pub mod media;
+pub mod motion;
 pub mod naming;
 #[doc(hidden)]
 pub mod testutil;

@@ -153,9 +153,18 @@ pub fn takeout_media_name(json_name: &str) -> Option<String> {
 
 const MAC_EPOCH_OFFSET: i64 = 2_082_844_800; // 1904-01-01 -> 1970-01-01
 
-/// Walk top-level ISO-BMFF boxes with ranged reads, find `moov/mvhd`, return creation time.
+/// Movie header fields read from `moov/mvhd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mvhd {
+    /// Creation time, unix seconds (None when absent or implausible).
+    pub created: Option<i64>,
+    /// Duration in milliseconds (None when the timescale is 0 or the header is short).
+    pub duration_ms: Option<u64>,
+}
+
+/// Walk top-level ISO-BMFF boxes with ranged reads, find `moov/mvhd`, return its fields.
 /// `read(offset, len)` returns up to `len` bytes starting at `offset`.
-pub async fn from_mp4<F, Fut>(file_size: u64, mut read: F) -> Result<Option<i64>>
+pub async fn mp4_header<F, Fut>(file_size: u64, mut read: F) -> Result<Option<Mvhd>>
 where
     F: FnMut(u64, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
@@ -194,22 +203,41 @@ where
     Ok(None)
 }
 
-fn mvhd_in(moov: &[u8]) -> Option<i64> {
+/// Creation time of an mp4/mov (see [`mp4_header`]).
+pub async fn from_mp4<F, Fut>(file_size: u64, read: F) -> Result<Option<i64>>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+{
+    Ok(mp4_header(file_size, read).await?.and_then(|m| m.created))
+}
+
+fn mvhd_in(moov: &[u8]) -> Option<Mvhd> {
     let mut i = 0usize;
     while i + 8 <= moov.len() {
         let size = u32::from_be_bytes(moov[i..i + 4].try_into().ok()?) as usize;
         if &moov[i + 4..i + 8] == b"mvhd" {
             let p = &moov[i + 8..];
             let version = *p.first()?;
-            let created = if version == 1 {
-                u64::from_be_bytes(p.get(4..12)?.try_into().ok()?) as i64
+            let (created, timescale, duration) = if version == 1 {
+                (
+                    u64::from_be_bytes(p.get(4..12)?.try_into().ok()?),
+                    u32::from_be_bytes(p.get(20..24)?.try_into().ok()?) as u64,
+                    p.get(24..32).map(|b| u64::from_be_bytes(b.try_into().unwrap())),
+                )
             } else {
-                u32::from_be_bytes(p.get(4..8)?.try_into().ok()?) as i64
+                (
+                    u32::from_be_bytes(p.get(4..8)?.try_into().ok()?) as u64,
+                    u32::from_be_bytes(p.get(12..16)?.try_into().ok()?) as u64,
+                    p.get(16..20).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as u64),
+                )
             };
-            if created == 0 {
-                return None;
-            }
-            return plausible(created - MAC_EPOCH_OFFSET);
+            let created = if created == 0 { None } else { plausible(created as i64 - MAC_EPOCH_OFFSET) };
+            let duration_ms = match duration {
+                Some(d) if timescale > 0 => Some(d.saturating_mul(1000) / timescale),
+                _ => None,
+            };
+            return Some(Mvhd { created, duration_ms });
         }
         if size < 8 {
             return None;
@@ -323,6 +351,27 @@ mod tests {
             assert_eq!(got, Some(ts));
             assert!(reads.get() <= 4);
         }
+    }
+
+    #[tokio::test]
+    async fn mvhd_duration_v0() {
+        let mut data = mp4_with_mvhd(3_800_000_000, false);
+        // mvhd body: ver/flags, created, modified, timescale, duration.
+        let at = data.windows(4).position(|w| w == b"mvhd").unwrap() + 4;
+        data[at + 12..at + 16].copy_from_slice(&600u32.to_be_bytes());
+        data[at + 16..at + 20].copy_from_slice(&1800u32.to_be_bytes());
+        let len = data.len() as u64;
+        let m = mp4_header(len, |off, n| {
+            let s = off as usize;
+            let e = ((off + n) as usize).min(data.len());
+            let v = data[s..e].to_vec();
+            async move { Ok(v) }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(m.duration_ms, Some(3000));
+        assert!(m.created.is_some());
     }
 
     #[test]
