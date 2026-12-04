@@ -192,21 +192,30 @@ private fun MediaPage(item: TimelineItem, active: Boolean, autoplay: Boolean, on
     var motionFile by remember(item.key) { mutableStateOf<File?>(null) }
     var playToken by remember(item.key) { mutableIntStateOf(0) }
     var fetch by remember(item.key) { mutableStateOf<Job?>(null) }
+    var playing by remember(item.key) { mutableStateOf(false) }
+    var zoomedNow by remember(item.key) { mutableStateOf(false) }
 
     /** Plays once: now if the clip is on disk, otherwise when the single in-flight fetch finishes. */
     fun playMotion() {
         if (!motionPossible) return
-        if (motionFile != null) { playToken++; return }
+        if (motionFile != null) { if (!zoomedNow) { playToken++; playing = true }; return }
         if (fetch?.isActive == true) return
         fetch = scope.launch {
             val f = withContext(Dispatchers.IO) { fetchMotion(ctx, item) }
-            if (f != null) { motionFile = f; playToken++ }
+            if (f != null) { motionFile = f; if (!zoomedNow) { playToken++; playing = true } }
         }
     }
     val playLatest by rememberUpdatedState(::playMotion)
 
     LaunchedEffect(item.key, active, autoplay) {
-        if (active && autoplay) playLatest() else if (!active) fetch?.cancel()
+        if (active && autoplay) playLatest()
+    }
+    LaunchedEffect(active) { if (!active) { playing = false; fetch?.cancel() } }
+    LaunchedEffect(autoplay) { if (!autoplay) fetch?.cancel() }
+    val onZoom: (Boolean) -> Unit = { z ->
+        zoomedNow = z
+        if (z) playing = false
+        onZoomChanged(z)
     }
     DisposableEffect(item.key) { onDispose { fetch?.cancel() } }
 
@@ -215,11 +224,11 @@ private fun MediaPage(item: TimelineItem, active: Boolean, autoplay: Boolean, on
             item.kind == MediaKind.VIDEO && active -> VideoPlayer(item)
             item.kind == MediaKind.VIDEO -> Thumbnail(item, Modifier.fillMaxSize(), ContentScale.Fit)
             item.localId != null -> key(item.key) {
-                ZoomablePhoto(DeviceMedia.uriFor(item.localId!!), onZoomChanged, onLongPress = { if (active) playLatest() })
+                ZoomablePhoto(DeviceMedia.uriFor(item.localId!!), onZoom, onLongPress = { if (active) playLatest() })
             }
-            else -> RemotePhoto(item, onZoomChanged, onLongPress = { if (active) playLatest() })
+            else -> RemotePhoto(item, onZoom, onLongPress = { if (active) playLatest() })
         }
-        if (active) MotionOverlay(motionFile, playToken)
+        if (active && playing) MotionOverlay(motionFile, playToken, onEnded = { playing = false })
     }
 }
 

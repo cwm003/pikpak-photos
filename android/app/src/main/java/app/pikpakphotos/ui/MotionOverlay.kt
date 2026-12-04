@@ -6,7 +6,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -26,7 +29,7 @@ private const val FADE_MS = 300
  */
 @OptIn(UnstableApi::class)
 @Composable
-fun MotionOverlay(file: File?, playToken: Int) {
+fun MotionOverlay(file: File?, playToken: Int, onEnded: () -> Unit = {}) {
     if (file == null) return
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -39,11 +42,15 @@ fun MotionOverlay(file: File?, playToken: Int) {
             prepare()
         }
     }
+    val onEndedLatest by rememberUpdatedState(onEnded)
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() { scope.launch { alpha.snapTo(1f) } }
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) scope.launch { alpha.animateTo(0f, androidx.compose.animation.core.tween(FADE_MS)) }
+                if (state == Player.STATE_ENDED) scope.launch {
+                    alpha.animateTo(0f, androidx.compose.animation.core.tween(FADE_MS))
+                    onEndedLatest()
+                }
             }
         }
         player.addListener(listener)
@@ -57,15 +64,14 @@ fun MotionOverlay(file: File?, playToken: Int) {
     }
     AndroidView(
         factory = {
-            PlayerView(it).apply {
-                useController = false
-                setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+            (android.view.LayoutInflater.from(it).inflate(app.pikpakphotos.R.layout.motion_player_view, null) as PlayerView).apply {
                 isClickable = false
                 isFocusable = false
+                this.alpha = 0f
                 this.player = player
             }
         },
         update = { it.alpha = alpha.value },
-        modifier = Modifier,
+        modifier = Modifier.fillMaxSize(),
     )
 }
