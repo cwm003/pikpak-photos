@@ -457,7 +457,8 @@ impl Db {
             let rows = match &groups {
                 None => {
                     let mut st = tx.prepare(&format!(
-                        "SELECT {REMOTE_COLS} FROM remote_items WHERE date_source IS NOT NULL AND date_source!='mtime'"
+                        "SELECT {REMOTE_COLS} FROM remote_items WHERE date_source IS NOT NULL
+                           AND date_source NOT IN ('mtime','filename')"
                     ))?;
                     let rows = st.query_map([], remote_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                     rows

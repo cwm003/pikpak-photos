@@ -33,10 +33,12 @@ pub fn group_key(path: &str, name: &str) -> (String, String) {
     (naming::parent(path), naming::stem(name).to_lowercase())
 }
 
-/// A resolved capture time that is not the low-confidence modified time.
+/// A resolved capture time read from the file itself (or a sidecar or the device). File-name dates
+/// don't count: a still and video sharing a stem would get the same date from it, so the time
+/// check would prove nothing. Modified times are low confidence.
 fn confident_time(c: &Candidate) -> Option<i64> {
     match (c.taken_at, c.date_source) {
-        (Some(t), Some(src)) if src != DateSource::ModifiedTime => Some(t),
+        (Some(t), Some(src)) if !matches!(src, DateSource::ModifiedTime | DateSource::FileName) => Some(t),
         _ => None,
     }
 }
@@ -161,6 +163,20 @@ mod tests {
         let mut v = video("/c/IMG_1.MOV", T);
         v.date_source = Some(DateSource::ModifiedTime);
         assert!(infer(&[still("/c/IMG_1.HEIC", T)], &[v]).is_empty());
+    }
+
+    #[test]
+    fn rejects_file_name_dates() {
+        let (mut s, mut v) = (still("/c/Party 2021-05-01.jpg", T), video("/c/Party 2021-05-01.mp4", T));
+        // Positive control: the same files with dates read from their contents pair.
+        assert_eq!(infer(&[s.clone()], &[v.clone()]), vec![pair("/c/Party 2021-05-01.mp4", "/c/Party 2021-05-01.jpg")]);
+        s.date_source = Some(DateSource::FileName);
+        v.date_source = Some(DateSource::FileName);
+        v.duration_ms = None;
+        assert!(infer(&[s.clone()], &[v.clone()]).is_empty());
+        // Either side on a file-name date is enough to refuse.
+        assert!(infer(&[s], &[video("/c/Party 2021-05-01.mp4", T)]).is_empty());
+        assert!(infer(&[still("/c/Party 2021-05-01.jpg", T)], &[v]).is_empty());
     }
 
     #[test]
