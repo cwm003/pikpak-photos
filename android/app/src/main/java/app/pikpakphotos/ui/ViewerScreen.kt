@@ -30,6 +30,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -51,11 +56,15 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import java.io.File
 import app.pikpakphotos.core.Core
 import app.pikpakphotos.data.DeviceMedia
-import coil3.compose.AsyncImage
-import java.io.File
-import java.security.MessageDigest
+import me.saket.telephoto.zoomable.DoubleClickToZoomListener
+import me.saket.telephoto.zoomable.DynamicZoomSpec
+import me.saket.telephoto.zoomable.ZoomSpec
+import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
+import me.saket.telephoto.zoomable.rememberZoomableImageState
+import me.saket.telephoto.zoomable.rememberZoomableState
 import java.text.DateFormat
 import java.util.Date
 import uniffi.pikpak_core.Badge
@@ -70,6 +79,8 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
     BackHandler(onBack = close)
     val current = items.getOrNull(pager.currentPage) ?: return
     var confirmRemote by remember { mutableStateOf(false) }
+    var zoomed by remember { mutableStateOf(false) }
+    LaunchedEffect(pager.currentPage) { zoomed = false }
 
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) current.localId?.let { vm.confirmDeleted(listOf(it)); close() }
@@ -78,8 +89,17 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
     val scope = rememberCoroutineScope()
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { items[it].key }) { page ->
-            MediaPage(items[page], active = page == pager.currentPage)
+        HorizontalPager(
+            state = pager,
+            modifier = Modifier.fillMaxSize(),
+            userScrollEnabled = !zoomed,
+            key = { items[it].key },
+        ) { page ->
+            MediaPage(
+                items[page],
+                active = page == pager.currentPage,
+                onZoomChanged = { if (page == pager.currentPage) zoomed = it },
+            )
         }
         Column(Modifier.fillMaxWidth().safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -144,40 +164,70 @@ fun ViewerScreen(vm: AppViewModel, items: List<TimelineItem>, start: Int, onClos
 }
 
 @Composable
-private fun MediaPage(item: TimelineItem, active: Boolean) {
+private fun MediaPage(item: TimelineItem, active: Boolean, onZoomChanged: (Boolean) -> Unit) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         when {
             item.kind == MediaKind.VIDEO && active -> VideoPlayer(item)
             item.kind == MediaKind.VIDEO -> Thumbnail(item, Modifier.fillMaxSize(), ContentScale.Fit)
-            item.localId != null -> AsyncImage(
-                model = DeviceMedia.uriFor(item.localId!!),
-                contentDescription = item.fileName,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(),
-            )
-            else -> RemotePhoto(item)
+            item.localId != null -> key(item.key) {
+                ZoomablePhoto(DeviceMedia.uriFor(item.localId!!), onZoomChanged, onLongPress = {})
+            }
+            else -> RemotePhoto(item, onZoomChanged)
         }
     }
 }
 
 @Composable
-private fun RemotePhoto(item: TimelineItem) {
-    val ctx = LocalContext.current
+private fun RemotePhoto(item: TimelineItem, onZoomChanged: (Boolean) -> Unit) {
     val path = item.remotePath ?: return
     val file by produceState<File?>(null, path) {
-        val dir = File(ctx.cacheDir, "view").apply { mkdirs() }
-        val ext = path.substringAfterLast('.', "bin")
-        val f = File(dir, sha1(path) + "." + ext)
-        if (!f.exists()) runCatching { Core.get.downloadRemote(path, f.absolutePath) }
-        value = f.takeIf { it.exists() }
+        value = runCatching { Core.get.remoteOriginal(path) }.getOrNull()?.let(::File)?.takeIf { it.exists() }
     }
     val f = file
     if (f == null) {
         Thumbnail(item, Modifier.fillMaxSize(), ContentScale.Fit)
         CircularProgressIndicator()
     } else {
-        AsyncImage(model = f, contentDescription = item.fileName, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+        key(item.key) { ZoomablePhoto(f, onZoomChanged, onLongPress = {}) }
     }
+}
+
+private const val MAX_ZOOM = 5f
+private const val DOUBLE_TAP_ZOOM = 2.5f
+
+/** Zoom limits are relative to the fitted size (not the pixel size), so 1x always means "fit". */
+private val fitRelativeZoomSpec = DynamicZoomSpec { inputs ->
+    val fit = inputs.scaledContentBounds.size.maxDimension / inputs.unscaledContentSize.maxDimension
+    ZoomSpec(maxZoomFactor = MAX_ZOOM * fit)
+}
+
+/** Fit to 2.5x at the tapped point, and back to fit when already zoomed. */
+private val toggleFitAndDoubleTapZoom = DoubleClickToZoomListener { state, centroid ->
+    if ((state.zoomFraction ?: 0f) > ZOOMED_FRACTION) {
+        state.resetZoom()
+    } else {
+        state.zoomTo(state.zoomSpec.maximum.factor * (DOUBLE_TAP_ZOOM / MAX_ZOOM), centroid)
+    }
+}
+
+private const val ZOOMED_FRACTION = 0.01f
+
+@Composable
+fun ZoomablePhoto(model: Any, onZoomChanged: (Boolean) -> Unit, onLongPress: () -> Unit) {
+    val zoomable = rememberZoomableState(zoomSpec = fitRelativeZoomSpec)
+    val imageState = rememberZoomableImageState(zoomable)
+    val zoomed by remember(zoomable) { derivedStateOf { (zoomable.zoomFraction ?: 0f) > ZOOMED_FRACTION } }
+    val onZoomChangedLatest by rememberUpdatedState(onZoomChanged)
+    LaunchedEffect(zoomable) { snapshotFlow { zoomed }.collect { onZoomChangedLatest(it) } }
+    DisposableEffect(zoomable) { onDispose { onZoomChangedLatest(false) } }
+    ZoomableAsyncImage(
+        model = model,
+        contentDescription = null,
+        state = imageState,
+        modifier = Modifier.fillMaxSize(),
+        onLongClick = { if (!zoomed) onLongPress() },
+        onDoubleClick = toggleFitAndDoubleTapZoom,
+    )
 }
 
 @OptIn(UnstableApi::class)
@@ -199,6 +249,3 @@ private fun VideoPlayer(item: TimelineItem) {
     DisposableEffect(player) { onDispose { player.release() } }
     AndroidView(factory = { PlayerView(it).apply { this.player = player } }, modifier = Modifier.fillMaxSize())
 }
-
-private fun sha1(s: String): String =
-    MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
