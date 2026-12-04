@@ -856,3 +856,40 @@ async fn saved_copy_is_matched_not_reuploaded() {
     assert_eq!(items[0].badge, Badge::BackedUp);
     assert!(engine.next_upload_batch(10).await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_remote_original_calls_share_one_intact_file() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    write(srv, "PikPak Photos/Cam/big.jpg", &bytes);
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.scan_remote().await.unwrap();
+    let path = "/PikPak Photos/Cam/big.jpg".to_string();
+    let (a, b, c) = tokio::join!(
+        engine.remote_original(path.clone()),
+        engine.remote_original(path.clone()),
+        engine.remote_original(path.clone())
+    );
+    let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    assert_eq!(std::fs::read(&a).unwrap(), bytes);
+    let names: Vec<_> = std::fs::read_dir(cache_dir.path().join("view")).unwrap().collect();
+    assert_eq!(names.len(), 1, "no temp files left: {names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_download_leaves_no_cache_file() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let file = write(srv, "PikPak Photos/Cam/cut.jpg", &[7u8; 5000]);
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.scan_remote().await.unwrap();
+    std::fs::write(file, [7u8; 100]).unwrap(); // server copy no longer matches the indexed size
+    assert!(engine.remote_original("/PikPak Photos/Cam/cut.jpg".into()).await.is_err());
+    let left: Vec<_> = std::fs::read_dir(cache_dir.path().join("view")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}

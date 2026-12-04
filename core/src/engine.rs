@@ -61,11 +61,24 @@ fn sha1_hex(s: &str) -> String {
     hex::encode(Sha1::digest(s.as_bytes()))
 }
 
-/// Sibling temp name for an atomic write to `dest`.
+/// Sibling temp name for an atomic write to `dest`, unique per call so concurrent writers of the
+/// same cache file never share (and truncate) a temp file.
 fn tmp_name(dest: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut n = dest.file_name().unwrap_or_default().to_os_string();
-    n.push(".tmp");
+    n.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     dest.with_file_name(n)
+}
+
+/// Move a fully written temp file onto `dest`. A lost race (dest already there) counts as success.
+async fn publish(tmp: &Path, dest: &Path) -> Result<()> {
+    match tokio::fs::rename(tmp, dest).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            if dest.exists() { Ok(()) } else { Err(e.into()) }
+        }
+    }
 }
 
 /// Lowercase extension of `name`, or `fallback`.
@@ -132,19 +145,31 @@ impl Engine {
     /// Store `bytes` at `dest` via a temp name so a half-written file is never taken for a cached one.
     async fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
         let tmp = tmp_name(dest);
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, dest).await?;
-        Ok(())
+        if let Err(e) = tokio::fs::write(&tmp, bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        publish(&tmp, dest).await
     }
 
     /// Download `path` to `dest` (temp name, then rename), cap the cache, return `dest`.
-    async fn download_cached(&self, dav: &DavClient, path: &str, dest: &Path, max: u64) -> Result<()> {
+    async fn download_cached(&self, dav: &DavClient, path: &str, dest: &Path, expected: u64, max: u64) -> Result<()> {
         let tmp = tmp_name(dest);
-        if let Err(e) = dav.download(path, &tmp).await {
+        // `download` stages in `<tmp>.part`; clean both on failure.
+        let part = tmp.with_extension("part");
+        let got = match dav.download(path, &tmp).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e);
+            }
+        };
+        if got != expected {
             let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
+            return Err(CoreError::Io { msg: format!("{path}: got {got} bytes, expected {expected}") });
         }
-        tokio::fs::rename(&tmp, dest).await?;
+        publish(&tmp, dest).await?;
         if let Some(dir) = dest.parent() {
             self.prune_cache(dir, max, dest);
         }
@@ -979,7 +1004,7 @@ impl Engine {
         let dest = self.cache_file("view", &row.path, row.size, &ext_of(&row.name, "bin"))?;
         if !dest.exists() {
             let dav = self.dav()?;
-            self.download_cached(&dav, &row.path, &dest, VIEW_CACHE_MAX).await?;
+            self.download_cached(&dav, &row.path, &dest, row.size, VIEW_CACHE_MAX).await?;
         }
         if row.kind == MediaKind::Photo && row.motion_offset.is_none() {
             let (p, size) = (dest.clone(), row.size);
@@ -1013,7 +1038,7 @@ impl Engine {
             };
             let dest = self.cache_file("motion", vpath, vsize, &ext_of(naming::file_name(vpath), "mp4"))?;
             if !dest.exists() {
-                self.download_cached(&dav, vpath, &dest, MOTION_CACHE_MAX).await?;
+                self.download_cached(&dav, vpath, &dest, vsize, MOTION_CACHE_MAX).await?;
             }
             return Ok(Some(dest.to_string_lossy().into()));
         }
@@ -1039,7 +1064,7 @@ impl Engine {
                 Some(b) if !b.is_empty() => b,
                 _ => dav.get_range(&row.path, offset, row.size.saturating_sub(offset)).await?,
             };
-            if !motion::looks_like_mp4(&bytes) {
+            if bytes.len() as u64 != row.size.saturating_sub(offset) || !motion::looks_like_mp4(&bytes) {
                 return Ok(None);
             }
             Self::write_atomic(&dest, &bytes).await?;
@@ -1069,8 +1094,22 @@ impl Engine {
             if off >= 0 && !out.exists() {
                 f.seek(SeekFrom::Start(off as u64))?;
                 let tmp = tmp_name(&out);
-                std::io::copy(&mut f.by_ref().take(size - off as u64), &mut std::fs::File::create(&tmp)?)?;
-                std::fs::rename(&tmp, &out)?;
+                let want = size - off as u64;
+                let copied = std::fs::File::create(&tmp).and_then(|mut t| std::io::copy(&mut f.by_ref().take(want), &mut t));
+                match copied {
+                    Ok(n) if n == want => {
+                        if let Err(e) = std::fs::rename(&tmp, &out) {
+                            let _ = std::fs::remove_file(&tmp);
+                            if !out.exists() {
+                                return Err(e);
+                            }
+                        }
+                    }
+                    other => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(other.err().unwrap_or_else(|| std::io::Error::other("short copy")));
+                    }
+                }
             }
             Ok(off)
         })
