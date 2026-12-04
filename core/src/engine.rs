@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt};
 use sha1::{Digest, Sha1};
 
+use crate::cache;
 use crate::dates;
 use crate::dav::DavClient;
 use crate::db::{self, state, Db, LocalRow, RemoteRow};
@@ -32,6 +33,8 @@ pub trait PlatformBridge: Send + Sync {
 const THUMB_PX: u32 = 512;
 const MAX_PHOTO_DOWNLOAD_FOR_THUMB: u64 = 80 * 1024 * 1024;
 const HEAD_BYTES: u64 = 256 * 1024;
+const VIEW_CACHE_MAX: u64 = 1024 * 1024 * 1024;
+const MOTION_CACHE_MAX: u64 = 200 * 1024 * 1024;
 
 /// What one read of a PikPak item's head found.
 struct Resolved {
@@ -58,6 +61,34 @@ fn sha1_hex(s: &str) -> String {
     hex::encode(Sha1::digest(s.as_bytes()))
 }
 
+/// Sibling temp name for an atomic write to `dest`.
+fn tmp_name(dest: &Path) -> PathBuf {
+    let mut n = dest.file_name().unwrap_or_default().to_os_string();
+    n.push(".tmp");
+    dest.with_file_name(n)
+}
+
+/// Lowercase extension of `name`, or `fallback`.
+fn ext_of(name: &str, fallback: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, e)) if !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()) => e.to_ascii_lowercase(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Offset of the video embedded in the file `f` (-1: none), from its head and the 8 bytes at the offset.
+fn probe_motion_file(f: &mut std::fs::File, size: u64) -> std::io::Result<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut head = vec![];
+    f.seek(SeekFrom::Start(0))?;
+    f.take(HEAD_BYTES.min(size)).read_to_end(&mut head)?;
+    let Some(off) = motion::embedded_video_offset(&head, size) else { return Ok(-1) };
+    let mut eight = vec![];
+    f.seek(SeekFrom::Start(off))?;
+    f.take(8).read_to_end(&mut eight)?;
+    Ok(if motion::looks_like_mp4(&eight) { off as i64 } else { -1 })
+}
+
 impl Engine {
     fn db(&self) -> std::sync::MutexGuard<'_, Db> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
@@ -80,9 +111,44 @@ impl Engine {
         Ok(format!("/{}", naming::validate_segment(&s.root_name, "Backup folder name")?))
     }
 
-    #[allow(dead_code)] // used by the viewer caches in later tasks
     fn cache_dir(&self) -> PathBuf {
         self.cache_dir.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `<cache_dir>/<sub>/<sha1(key|size)>.<ext>`, creating the directory.
+    fn cache_file(&self, sub: &str, key: &str, size: u64, ext: &str) -> Result<PathBuf> {
+        let dir = self.cache_dir().join(sub);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir.join(format!("{}.{ext}", sha1_hex(&format!("{key}|{size}")))))
+    }
+
+    /// Cap `dir` after `written` was added. A failure here never fails the caller.
+    fn prune_cache(&self, dir: &Path, max: u64, written: &Path) {
+        if let Err(e) = cache::prune_keeping(dir, max, Some(written)) {
+            self.log(format!("cache prune {}: {e}", dir.display()));
+        }
+    }
+
+    /// Store `bytes` at `dest` via a temp name so a half-written file is never taken for a cached one.
+    async fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+        let tmp = tmp_name(dest);
+        tokio::fs::write(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, dest).await?;
+        Ok(())
+    }
+
+    /// Download `path` to `dest` (temp name, then rename), cap the cache, return `dest`.
+    async fn download_cached(&self, dav: &DavClient, path: &str, dest: &Path, max: u64) -> Result<()> {
+        let tmp = tmp_name(dest);
+        if let Err(e) = dav.download(path, &tmp).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        tokio::fs::rename(&tmp, dest).await?;
+        if let Some(dir) = dest.parent() {
+            self.prune_cache(dir, max, dest);
+        }
+        Ok(())
     }
 
     fn thumb_cache(&self, key: &str) -> PathBuf {
@@ -906,6 +972,118 @@ impl Engine {
         Ok(HttpRequest { method: "GET".into(), url: dav.url(&path), headers: dav.auth_headers() })
     }
 
+    /// Local path of a PikPak item's original, downloading it into the view cache if needed.
+    /// A photo not yet checked for an embedded video is probed from the downloaded file.
+    pub async fn remote_original(&self, path: String) -> Result<String> {
+        let row = self.db().remote(&path)?.ok_or(CoreError::NotFound { path: path.clone() })?;
+        let dest = self.cache_file("view", &row.path, row.size, &ext_of(&row.name, "bin"))?;
+        if !dest.exists() {
+            let dav = self.dav()?;
+            self.download_cached(&dav, &row.path, &dest, VIEW_CACHE_MAX).await?;
+        }
+        if row.kind == MediaKind::Photo && row.motion_offset.is_none() {
+            let (p, size) = (dest.clone(), row.size);
+            let off = tokio::task::spawn_blocking(move || std::fs::File::open(p).and_then(|mut f| probe_motion_file(&mut f, size)))
+                .await
+                .map_err(|e| CoreError::Io { msg: e.to_string() })?;
+            match off {
+                Ok(off) => self.db().set_remote_media_info(&row.path, None, Some(off))?,
+                Err(e) => self.log(format!("motion {}: {e}", row.path)),
+            }
+        }
+        Ok(dest.to_string_lossy().into())
+    }
+
+    /// Local `.mp4`/`.mov` of a PikPak still's Live/Motion video: a paired video file, or the video
+    /// embedded in the photo. `None` when the item has no motion.
+    pub async fn motion_video(&self, path: String) -> Result<Option<String>> {
+        let Some(row) = self.db().remote(&path)? else { return Ok(None) };
+        if row.kind != MediaKind::Photo {
+            return Ok(None);
+        }
+        let dav = self.dav()?;
+        let motion_dir = self.cache_dir().join("motion");
+
+        let paired = self.db().paired_videos(&row.path)?;
+        if let Some(vpath) = paired.first() {
+            let known = self.db().remote(vpath)?;
+            let vsize = match known {
+                Some(v) => v.size,
+                None => dav.stat(vpath).await?.ok_or(CoreError::NotFound { path: vpath.clone() })?.size,
+            };
+            let dest = self.cache_file("motion", vpath, vsize, &ext_of(naming::file_name(vpath), "mp4"))?;
+            if !dest.exists() {
+                self.download_cached(&dav, vpath, &dest, MOTION_CACHE_MAX).await?;
+            }
+            return Ok(Some(dest.to_string_lossy().into()));
+        }
+
+        let offset = match row.motion_offset {
+            Some(o) => o,
+            None => {
+                let head = dav.get_range(&row.path, 0, HEAD_BYTES.min(row.size.max(1))).await?;
+                let Some(o) = self.probe_motion(&dav, &row, &head).await else { return Ok(None) };
+                self.db().set_remote_media_info(&row.path, None, Some(o))?;
+                o
+            }
+        };
+        if offset < 0 {
+            return Ok(None);
+        }
+        let dest = self.cache_file("motion", &row.path, row.size, "mp4")?;
+        if !dest.exists() {
+            let offset = offset as u64;
+            let original = self.cache_file("view", &row.path, row.size, &ext_of(&row.name, "bin"))?;
+            let cached = if original.exists() { slice_file(&original, offset).ok() } else { None };
+            let bytes = match cached {
+                Some(b) if !b.is_empty() => b,
+                _ => dav.get_range(&row.path, offset, row.size.saturating_sub(offset)).await?,
+            };
+            if !motion::looks_like_mp4(&bytes) {
+                return Ok(None);
+            }
+            Self::write_atomic(&dest, &bytes).await?;
+            self.prune_cache(&motion_dir, MOTION_CACHE_MAX, &dest);
+        }
+        Ok(Some(dest.to_string_lossy().into()))
+    }
+
+    /// The video embedded in a device photo (Android), read from an open file descriptor that the
+    /// caller keeps ownership of. Stores whether the photo has one.
+    #[cfg(unix)]
+    pub async fn motion_video_fd(&self, local_id: String, fd: i32) -> Result<Option<String>> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::fd::BorrowedFd;
+        if fd < 0 {
+            return Err(CoreError::Invalid { msg: "bad file descriptor".into() });
+        }
+        // SAFETY: the caller guarantees `fd` is open for the duration of this call; we dup it.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let mut f = std::fs::File::from(owned);
+        let size = f.metadata()?.len();
+        let dest = self.cache_file("motion", &local_id, size, "mp4")?;
+        let motion_dir = self.cache_dir().join("motion");
+        let (out, id) = (dest.clone(), local_id.clone());
+        let offset = tokio::task::spawn_blocking(move || -> std::io::Result<i64> {
+            let off = probe_motion_file(&mut f, size)?;
+            if off >= 0 && !out.exists() {
+                f.seek(SeekFrom::Start(off as u64))?;
+                let tmp = tmp_name(&out);
+                std::io::copy(&mut f.by_ref().take(size - off as u64), &mut std::fs::File::create(&tmp)?)?;
+                std::fs::rename(&tmp, &out)?;
+            }
+            Ok(off)
+        })
+        .await
+        .map_err(|e| CoreError::Io { msg: e.to_string() })??;
+        self.db().set_local_motion_offset(&id, offset)?;
+        if offset < 0 {
+            return Ok(None);
+        }
+        self.prune_cache(&motion_dir, MOTION_CACHE_MAX, &dest);
+        Ok(Some(dest.to_string_lossy().into()))
+    }
+
     pub async fn download_remote(&self, path: String, dest_path: String) -> Result<u64> {
         self.dav()?.download(&path, Path::new(&dest_path)).await
     }
@@ -976,6 +1154,16 @@ impl Engine {
         let videos = db.load_settings()?.backup_videos;
         db.timeline(cursor.as_ref(), limit.clamp(1, 2000), videos)
     }
+}
+
+/// Bytes of `path` from `offset` to the end.
+fn slice_file(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut v = vec![];
+    f.read_to_end(&mut v)?;
+    Ok(v)
 }
 
 /// For a companion file: the main asset's PikPak file name with the companion's extension.

@@ -687,3 +687,172 @@ async fn capture_dates_survive_fetch_errors_and_missing_device_dates() {
     assert_eq!(find(&page, "IMG-20240101-WA0001.jpg").taken_at, 1_704_110_400); // 2024-01-01 12:00 UTC
     assert_eq!(find(&page, "IMG-20200202-WA0002.jpg").taken_at, 1_600_000_000);
 }
+
+fn new_viewer_engine(app: &Path, cache: &Path, url: &str) -> Arc<Engine> {
+    let engine = Engine::new(
+        app.to_string_lossy().into(),
+        "phone".into(),
+        0,
+        Arc::new(FakePlatform { logs: Mutex::new(vec![]) }),
+    )
+    .unwrap();
+    engine.set_cache_dir(cache.to_string_lossy().into()).unwrap();
+    engine
+        .configure_account(AccountConfig { server_url: url.into(), username: "u".into(), password: "p".into() })
+        .unwrap();
+    engine
+}
+
+fn motion_of(engine: &Engine, name: &str) -> bool {
+    engine.timeline(None, 100).unwrap().items.into_iter().find(|i| i.file_name == name).unwrap().motion
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_video_for_pair() {
+    use chrono::TimeZone;
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let utc = chrono::Utc.with_ymd_and_hms(2021, 5, 1, 10, 0, 0).unwrap().timestamp();
+    let clip = mp4_with_creation(utc);
+    write(srv, "Takeout/Camera/IMG_9.HEIC", &pikpak_core::testutil::jpeg_with_exif_date("2021:05:01 10:00:00"));
+    write(srv, "Takeout/Camera/IMG_9.MP4", &clip);
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.add_scan_root("/Takeout".into()).unwrap();
+    engine.scan_remote().await.unwrap();
+    engine.enrich_dates(100).await.unwrap();
+
+    let p = engine.motion_video("/Takeout/Camera/IMG_9.HEIC".into()).await.unwrap().expect("paired video");
+    assert!(p.starts_with(cache_dir.path().join("motion").to_str().unwrap()), "{p}");
+    assert_eq!(std::fs::read(&p).unwrap(), clip);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_video_for_embedded() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let clip = mp4_with_creation(1_600_000_000);
+    let name = "PXL_20230101_101010123.MP.jpg";
+    write(srv, &format!("PikPak Photos/Cam/{name}"), &pikpak_core::testutil::jpeg_with_motion(5000, &clip, pikpak_core::testutil::XmpStyle::Container));
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.scan_remote().await.unwrap();
+    engine.enrich_dates(10).await.unwrap();
+    assert!(motion_of(&engine, name));
+
+    let p = engine.motion_video(format!("/PikPak Photos/Cam/{name}")).await.unwrap().expect("embedded video");
+    assert!(p.ends_with(".mp4"), "{p}");
+    assert_eq!(std::fs::read(&p).unwrap(), clip);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_video_probes_unchecked_photo() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let clip = mp4_with_creation(1_600_000_000);
+    // No name hint, so enrichment never probes it; the viewer does.
+    write(srv, "PikPak Photos/Cam/plain.jpg", &pikpak_core::testutil::jpeg_with_motion(5000, &clip, pikpak_core::testutil::XmpStyle::MicroVideo));
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.scan_remote().await.unwrap();
+    let p = engine.motion_video("/PikPak Photos/Cam/plain.jpg".into()).await.unwrap().expect("embedded video");
+    assert_eq!(std::fs::read(&p).unwrap(), clip);
+    assert!(motion_of(&engine, "plain.jpg"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_video_none_for_bad_offset() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let clip = mp4_with_creation(1_600_000_000);
+    let name = "PXL_20230101_101010123.MP.jpg";
+    // XMP says the video is 10 bytes shorter than what is appended: the offset misses `ftyp`.
+    let mut bytes = pikpak_core::testutil::jpeg_with_motion(5000, &clip, pikpak_core::testutil::XmpStyle::Container);
+    bytes.extend_from_slice(&[0; 10]);
+    write(srv, &format!("PikPak Photos/Cam/{name}"), &bytes);
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.scan_remote().await.unwrap();
+    engine.enrich_dates(10).await.unwrap();
+    assert!(!motion_of(&engine, name));
+    assert_eq!(engine.motion_video(format!("/PikPak Photos/Cam/{name}")).await.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_original_caches_and_probes() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let clip = mp4_with_creation(1_600_000_000);
+    let bytes = pikpak_core::testutil::jpeg_with_motion(5000, &clip, pikpak_core::testutil::XmpStyle::Container);
+    let file = write(srv, "PikPak Photos/Cam/Shot.JPG", &bytes);
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine.scan_remote().await.unwrap();
+
+    let path = "/PikPak Photos/Cam/Shot.JPG".to_string();
+    let p = engine.remote_original(path.clone()).await.unwrap();
+    assert!(p.starts_with(cache_dir.path().join("view").to_str().unwrap()), "{p}");
+    assert!(p.ends_with(".jpg"), "extension is lowercased: {p}");
+    assert_eq!(std::fs::read(&p).unwrap(), bytes);
+    assert!(motion_of(&engine, "Shot.JPG"), "the download probed the photo");
+
+    // Served from the cache: the server no longer has it.
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(engine.remote_original(path.clone()).await.unwrap(), p);
+    // The embedded video comes out of the cached original.
+    let m = engine.motion_video(path).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(m).unwrap(), clip);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_video_fd_reads_local_file() {
+    use std::os::fd::AsRawFd;
+    let (app_dir, cache_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let clip = mp4_with_creation(1_600_000_000);
+    let bytes = pikpak_core::testutil::jpeg_with_motion(5000, &clip, pikpak_core::testutil::XmpStyle::Container);
+    let file = write(dev_dir.path(), "MVIMG_1.jpg", &bytes);
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), "http://127.0.0.1:9/");
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "cam".into(), local_name: "Camera".into(), remote_name: "Cam".into(), enabled: true })
+        .unwrap();
+    let gen = engine.begin_local_sync().unwrap();
+    engine.add_local_assets("cam".into(), gen, vec![asset("L1", "MVIMG_1.jpg", bytes.len() as u64, 1_700_000_000)]).unwrap();
+    engine.finish_local_sync("cam".into(), gen).unwrap();
+
+    let f = std::fs::File::open(&file).unwrap();
+    let p = engine.motion_video_fd("L1".into(), f.as_raw_fd()).await.unwrap().expect("embedded video");
+    assert_eq!(std::fs::read(&p).unwrap(), clip);
+    assert!(motion_of(&engine, "MVIMG_1.jpg"), "offset stored on the device item");
+
+    // A plain photo has none.
+    let plain = write(dev_dir.path(), "plain.jpg", &pikpak_core::testutil::jpeg_with_exif_date("2020:01:01 00:00:00"));
+    let f = std::fs::File::open(plain).unwrap();
+    assert_eq!(engine.motion_video_fd("L2".into(), f.as_raw_fd()).await.unwrap(), None);
+}
+
+/// Save to device puts a copy in a backup folder; it must match the PikPak original, not re-upload.
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_copy_is_matched_not_reuploaded() {
+    let (server_dir, app_dir, cache_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = server_dir.path();
+    let bytes = pikpak_core::testutil::jpeg_with_exif_date("2021:05:01 10:00:00");
+    write(srv, "Takeout/Camera/IMG_7.HEIC", &bytes);
+    let url = start_server(srv).await;
+    let engine = new_viewer_engine(app_dir.path(), cache_dir.path(), &url);
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "lib".into(), local_name: "Library".into(), remote_name: "Library".into(), enabled: true })
+        .unwrap();
+    engine.add_scan_root("/Takeout".into()).unwrap();
+    engine.scan_remote().await.unwrap();
+    engine.enrich_dates(10).await.unwrap();
+
+    let gen = engine.begin_local_sync().unwrap();
+    engine.add_local_assets("lib".into(), gen, vec![asset("S", "IMG_7.HEIC", bytes.len() as u64, 1_619_863_200)]).unwrap();
+    engine.finish_local_sync("lib".into(), gen).unwrap();
+
+    let items = engine.timeline(None, 100).unwrap().items;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].badge, Badge::BackedUp);
+    assert!(engine.next_upload_batch(10).await.unwrap().is_empty());
+}

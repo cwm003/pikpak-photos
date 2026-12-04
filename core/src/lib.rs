@@ -2,6 +2,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod cache;
 pub mod dates;
 pub mod dav;
 pub mod db;

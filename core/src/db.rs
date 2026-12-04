@@ -717,6 +717,12 @@ impl Db {
         Ok(())
     }
 
+    /// Record whether a device photo embeds a video (-1: checked, none).
+    pub fn set_local_motion_offset(&self, local_id: &str, motion_offset: i64) -> Result<()> {
+        self.conn.execute("UPDATE local_assets SET motion_offset=?2 WHERE local_id=?1", params![local_id, motion_offset])?;
+        Ok(())
+    }
+
     /// Unprobed photos whose names hint at a Motion Photo (`.MP.jpg`, `MVIMG_`).
     pub fn needs_motion_probe(&self, limit: u32) -> Result<Vec<RemoteRow>> {
         // LIKE is only a prefilter ('_' is a wildcard); the hint rule decides, before the limit.
