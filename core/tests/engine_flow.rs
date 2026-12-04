@@ -513,3 +513,58 @@ async fn live_photo_pairs() {
     let names: Vec<_> = engine.timeline(None, 50).unwrap().items.into_iter().map(|i| i.file_name).collect();
     assert_eq!(names, vec!["IMG_5.HEIC".to_string()], "only the unrelated file is left");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_dates_survive_fetch_errors_and_missing_device_dates() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let app_dir = tempfile::tempdir().unwrap();
+    let srv = server_dir.path();
+    let exif_jpeg = pikpak_core::testutil::jpeg_with_exif_date("2019:03:04 05:06:07");
+    write(srv, "Camera/ok.jpg", &exif_jpeg);
+    write(srv, "Camera/flaky.jpg", &exif_jpeg);
+
+    let url = start_server(srv).await;
+    let platform = Arc::new(FakePlatform { logs: Mutex::new(vec![]) });
+    let engine = Engine::new(app_dir.path().to_string_lossy().into(), "phone-1".into(), 0, platform).unwrap();
+    engine
+        .configure_account(AccountConfig { server_url: url, username: "u".into(), password: "p".into() })
+        .unwrap();
+    engine.add_scan_root("/Camera".into()).unwrap();
+    engine.scan_remote().await.unwrap();
+
+    // A read that fails must not pin the item to its upload/modified time.
+    std::fs::remove_file(srv.join("Camera/flaky.jpg")).unwrap();
+    assert_eq!(engine.enrich_dates(100).await.unwrap(), 1);
+    let page = engine.timeline(None, 100).unwrap();
+    let find = |p: &TimelinePage, n: &str| p.items.iter().find(|i| i.file_name == n).cloned().unwrap();
+    assert_eq!(find(&page, "ok.jpg").date_source, Some(DateSource::Exif));
+    assert_eq!(find(&page, "flaky.jpg").date_source, None);
+
+    // Once the file is readable again, the next pass resolves it.
+    write(srv, "Camera/flaky.jpg", &exif_jpeg);
+    assert_eq!(engine.enrich_dates(100).await.unwrap(), 1);
+    let page = engine.timeline(None, 100).unwrap();
+    assert_eq!(find(&page, "flaky.jpg").date_source, Some(DateSource::Exif));
+    assert_eq!(find(&page, "flaky.jpg").taken_at, 1_551_675_967);
+    assert_eq!(engine.enrich_dates(100).await.unwrap(), 0);
+
+    // Device items whose platform had no capture date (taken == modified) use the file name date.
+    engine
+        .set_backup_folder(BackupFolder {
+            local_folder_id: "wa".into(),
+            local_name: "WhatsApp Images".into(),
+            remote_name: "WhatsApp Images".into(),
+            enabled: true,
+        })
+        .unwrap();
+    let gen = engine.begin_local_sync().unwrap();
+    let mut real = asset("R", "IMG-20200202-WA0002.jpg", 5, 1_600_000_000);
+    real.modified_at = 1_700_000_000; // platform gave a real capture date: keep it
+    engine
+        .add_local_assets("wa".into(), gen, vec![asset("W", "IMG-20240101-WA0001.jpg", 5, 1_750_000_000), real])
+        .unwrap();
+    engine.finish_local_sync("wa".into(), gen).unwrap();
+    let page = engine.timeline(None, 100).unwrap();
+    assert_eq!(find(&page, "IMG-20240101-WA0001.jpg").taken_at, 1_704_110_400); // 2024-01-01 12:00 UTC
+    assert_eq!(find(&page, "IMG-20200202-WA0002.jpg").taken_at, 1_600_000_000);
+}

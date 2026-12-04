@@ -62,13 +62,17 @@ CREATE TABLE IF NOT EXISTS remote_items(
   origin TEXT NOT NULL,
   local_id TEXT,
   sidecar TEXT,
-  scan_gen INTEGER NOT NULL DEFAULT 0
+  scan_gen INTEGER NOT NULL DEFAULT 0,
+  date_tries INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ri_name_size ON remote_items(name COLLATE NOCASE, size);
 CREATE INDEX IF NOT EXISTS ri_taken ON remote_items(taken_at);
 CREATE INDEX IF NOT EXISTS ri_local ON remote_items(local_id);
 CREATE TABLE IF NOT EXISTS scan_roots(path TEXT PRIMARY KEY, enabled INTEGER NOT NULL, last_scan INTEGER);
 "#;
+
+/// Failed date reads per item before it waits for the next PikPak scan.
+const MAX_DATE_TRIES: i64 = 3;
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -158,7 +162,20 @@ impl Db {
             conn.execute_batch("ALTER TABLE local_assets ADD COLUMN companion_of TEXT;")?;
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS la_companion ON local_assets(companion_of);")?;
-        Ok(Db { conn })
+        let has_date_tries: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('remote_items') WHERE name='date_tries'")?
+            .exists([])?;
+        if !has_date_tries {
+            conn.execute_batch("ALTER TABLE remote_items ADD COLUMN date_tries INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        let db = Db { conn };
+        // Older versions stored the modified time whenever a date read failed (even a network
+        // error) and never retried, so cloud items sorted by upload time. Re-resolve them once.
+        if db.get_setting("dates_v2")?.is_none() {
+            db.conn.execute("UPDATE remote_items SET taken_at=NULL, date_source=NULL WHERE date_source='mtime'", [])?;
+            db.set_setting("dates_v2", "1")?;
+        }
+        Ok(db)
     }
 
     // ---- settings ----
@@ -275,6 +292,10 @@ impl Db {
                 "UPDATE local_assets SET seen_gen=?2, name=?3, size=?4, taken_at=?5, modified_at=?6,
                  state='pending', remote_path=NULL, error=NULL, attempts=0, updated_at=?7, folder_id=?8, companion_of=?9 WHERE local_id=?1",
             )?;
+            // Backed-up copies carry the device date into the shared index: keep it in step.
+            let mut sync_remote = tx.prepare(
+                "UPDATE remote_items SET taken_at=?2 WHERE local_id=?1 AND date_source='device' AND taken_at IS NOT ?2",
+            )?;
             let ts = now();
             for a in assets {
                 let existing: Option<(i64, String)> =
@@ -302,6 +323,7 @@ impl Db {
                             )?;
                         }
                         touch.execute(params![a.local_id, gen, a.file_name, a.taken_at, a.modified_at, folder_id, a.companion_of])?;
+                        sync_remote.execute(params![a.local_id, a.taken_at])?;
                     }
                 }
             }
@@ -503,7 +525,8 @@ impl Db {
                taken_at = CASE WHEN remote_items.size=excluded.size THEN remote_items.taken_at ELSE NULL END,
                date_source = CASE WHEN remote_items.size=excluded.size THEN remote_items.date_source ELSE NULL END,
                thumb_key = CASE WHEN remote_items.size=excluded.size THEN remote_items.thumb_key ELSE NULL END,
-               size=excluded.size, mtime=excluded.mtime, etag=excluded.etag, scan_gen=excluded.scan_gen",
+               size=excluded.size, mtime=excluded.mtime, etag=excluded.etag, scan_gen=excluded.scan_gen,
+               date_tries=0",
             params![path, name, size as i64, mtime, etag, kind.as_str(), origin, scan_gen],
         )?;
         Ok(())
@@ -611,10 +634,17 @@ impl Db {
 
     pub fn needs_date(&self, limit: u32) -> Result<Vec<RemoteRow>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {REMOTE_COLS} FROM remote_items WHERE date_source IS NULL ORDER BY mtime DESC LIMIT ?1"
+            "SELECT {REMOTE_COLS} FROM remote_items WHERE date_source IS NULL AND date_tries < ?2
+             ORDER BY date_tries, mtime DESC LIMIT ?1"
         ))?;
-        let rows = st.query_map([limit], remote_from_row)?;
+        let rows = st.query_map(params![limit, MAX_DATE_TRIES], remote_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reading the file failed (network, server): leave the date unresolved for a later pass.
+    pub fn date_read_failed(&self, path: &str) -> Result<()> {
+        self.conn.execute("UPDATE remote_items SET date_tries=date_tries+1 WHERE path=?1", [path])?;
+        Ok(())
     }
 
     pub fn remote_rows_for_index(&self) -> Result<Vec<RemoteRow>> {
@@ -778,5 +808,77 @@ mod tests {
         // Opening again is a no-op.
         drop(db);
         Db::open(path.to_str().unwrap()).unwrap();
+    }
+
+    fn remote_date(db: &Db, path: &str) -> (Option<i64>, Option<String>) {
+        db.conn
+            .query_row("SELECT taken_at, date_source FROM remote_items WHERE path=?1", [path], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn reopens_modified_time_dates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let db = Db::open(path.to_str().unwrap()).unwrap();
+            db.conn.execute("DELETE FROM settings WHERE key='dates_v2'", []).unwrap();
+            db.upsert_remote("/a.jpg", "a.jpg", 1, Some(5), None, MediaKind::Photo, "scan", 1).unwrap();
+            db.set_remote_date("/a.jpg", 5, DateSource::ModifiedTime).unwrap();
+            db.upsert_remote("/b.jpg", "b.jpg", 1, Some(5), None, MediaKind::Photo, "scan", 1).unwrap();
+            db.set_remote_date("/b.jpg", 1_600_000_000, DateSource::Exif).unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(remote_date(&db, "/a.jpg"), (None, None));
+        assert_eq!(remote_date(&db, "/b.jpg"), (Some(1_600_000_000), Some("exif".into())));
+        // Genuinely undated files are not re-read on every launch.
+        db.set_remote_date("/a.jpg", 5, DateSource::ModifiedTime).unwrap();
+        drop(db);
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(remote_date(&db, "/a.jpg"), (Some(5), Some("mtime".into())));
+    }
+
+    #[test]
+    fn corrected_device_date_follows_to_backed_up_copy() {
+        let mut db = Db::open_in_memory().unwrap();
+        let input = |t: i64| LocalAssetInput {
+            local_id: "L".into(),
+            file_name: "a.jpg".into(),
+            size: 1,
+            kind: MediaKind::Photo,
+            taken_at: t,
+            modified_at: 50,
+            companion_of: None,
+        };
+        db.upsert_local_assets("f", 1, &[input(50)]).unwrap();
+        let local = db.local("L").unwrap().unwrap();
+        db.record_backup(&local, "/b/a.jpg", Some(60)).unwrap();
+        db.upsert_remote("/x.jpg", "x.jpg", 1, Some(1), None, MediaKind::Photo, "scan", 1).unwrap();
+        db.set_remote_date("/x.jpg", 7, DateSource::Exif).unwrap();
+        db.conn.execute("UPDATE remote_items SET local_id='L' WHERE path='/x.jpg'", []).unwrap();
+
+        db.upsert_local_assets("f", 2, &[input(1_600_000_000)]).unwrap();
+        assert_eq!(remote_date(&db, "/b/a.jpg"), (Some(1_600_000_000), Some("device".into())));
+        assert_eq!(remote_date(&db, "/x.jpg"), (Some(7), Some("exif".into())));
+    }
+
+    #[test]
+    fn failed_date_reads_are_retried_a_few_times_then_skipped() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_remote("/a.jpg", "a.jpg", 1, Some(9), None, MediaKind::Photo, "scan", 1).unwrap();
+        db.upsert_remote("/b.jpg", "b.jpg", 1, Some(1), None, MediaKind::Photo, "scan", 1).unwrap();
+        db.date_read_failed("/a.jpg").unwrap();
+        // Untried rows come first, so one failing file cannot block the rest.
+        let names: Vec<_> = db.needs_date(10).unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["b.jpg", "a.jpg"]);
+        db.date_read_failed("/a.jpg").unwrap();
+        db.date_read_failed("/a.jpg").unwrap();
+        let names: Vec<_> = db.needs_date(10).unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["b.jpg"]);
+        // A new scan gives it another chance.
+        db.upsert_remote("/a.jpg", "a.jpg", 1, Some(9), None, MediaKind::Photo, "scan", 2).unwrap();
+        assert_eq!(db.needs_date(10).unwrap().len(), 2);
     }
 }

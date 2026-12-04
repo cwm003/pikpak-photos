@@ -139,40 +139,59 @@ impl Engine {
         self.verify(&local, &ticket.remote_path).await
     }
 
-    async fn resolve_date(&self, dav: &DavClient, row: &RemoteRow) -> (i64, DateSource) {
+    /// `None` when a read failed: the modified time is only a last resort for files that were
+    /// read and carry no date, never a stand-in for a network or server error.
+    async fn resolve_date(&self, dav: &DavClient, row: &RemoteRow) -> Option<(i64, DateSource)> {
         let tz = self.tz_offset.load(Ordering::Relaxed);
         if let Some(sc) = &row.sidecar {
-            if let Ok(bytes) = dav.get_bytes(sc).await {
-                if let Some(ts) = dates::from_takeout_json(&bytes) {
-                    return (ts, DateSource::TakeoutSidecar);
+            match dav.get_bytes(sc).await {
+                Ok(bytes) => {
+                    if let Some(ts) = dates::from_takeout_json(&bytes) {
+                        return Some((ts, DateSource::TakeoutSidecar));
+                    }
+                }
+                Err(CoreError::NotFound { .. }) => {}
+                Err(e) => {
+                    self.log(format!("date {}: sidecar: {e}", row.path));
+                    return None;
                 }
             }
         }
         if let Some(ts) = dates::from_file_name(&row.name, tz) {
-            return (ts, DateSource::FileName);
+            return Some((ts, DateSource::FileName));
         }
-        if let Ok(head) = dav.get_range(&row.path, 0, HEAD_BYTES.min(row.size.max(1))).await {
-            match media::sniff(&head) {
-                Container::IsoBmff => {
-                    let r = dates::from_mp4(row.size, |off, n| {
-                        let dav = dav.clone();
-                        let p = row.path.clone();
-                        async move { dav.get_range(&p, off, n).await }
-                    })
-                    .await;
-                    if let Ok(Some(ts)) = r {
-                        return (ts, DateSource::VideoHeader);
-                    }
-                }
-                Container::Other => {}
-                _ => {
-                    if let Some(ts) = dates::from_exif(&head, tz) {
-                        return (ts, DateSource::Exif);
+        let head = match dav.get_range(&row.path, 0, HEAD_BYTES.min(row.size.max(1))).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.log(format!("date {}: {e}", row.path));
+                return None;
+            }
+        };
+        match media::sniff(&head) {
+            Container::IsoBmff => {
+                let r = dates::from_mp4(row.size, |off, n| {
+                    let dav = dav.clone();
+                    let p = row.path.clone();
+                    async move { dav.get_range(&p, off, n).await }
+                })
+                .await;
+                match r {
+                    Ok(Some(ts)) => return Some((ts, DateSource::VideoHeader)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.log(format!("date {}: {e}", row.path));
+                        return None;
                     }
                 }
             }
+            Container::Other => {}
+            _ => {
+                if let Some(ts) = dates::from_exif(&head, tz) {
+                    return Some((ts, DateSource::Exif));
+                }
+            }
         }
-        (row.mtime.unwrap_or(0), DateSource::ModifiedTime)
+        Some((row.mtime.unwrap_or(0), DateSource::ModifiedTime))
     }
 
     async fn scan_tree(&self, dav: &DavClient, root: &str, gen: i64, meta: &str, report: &mut ScanReport) -> Result<()> {
@@ -316,6 +335,20 @@ impl Engine {
     }
 
     pub fn add_local_assets(&self, folder_id: String, generation: i64, assets: Vec<LocalAssetInput>) -> Result<()> {
+        // A platform with no capture date reports the modified time as taken_at (Android
+        // MediaStore without DATE_TAKEN). A date in the file name is closer to the real one.
+        let tz = self.tz_offset.load(Ordering::Relaxed);
+        let assets: Vec<LocalAssetInput> = assets
+            .into_iter()
+            .map(|mut a| {
+                if a.taken_at <= 0 || a.taken_at == a.modified_at {
+                    if let Some(ts) = dates::from_file_name(&a.file_name, tz) {
+                        a.taken_at = ts;
+                    }
+                }
+                a
+            })
+            .collect();
         self.db().upsert_local_assets(&folder_id, generation, &assets)
     }
 
@@ -688,22 +721,29 @@ impl Engine {
     pub async fn enrich_dates(&self, limit: u32) -> Result<u32> {
         let dav = self.dav()?;
         let rows = self.db().needs_date(limit)?;
-        let results: Vec<(String, i64, DateSource)> = stream::iter(rows)
+        let results: Vec<(String, Option<(i64, DateSource)>)> = stream::iter(rows)
             .map(|row| {
                 let dav = dav.clone();
                 async move {
-                    let (ts, src) = self.resolve_date(&dav, &row).await;
-                    (row.path, ts, src)
+                    let r = self.resolve_date(&dav, &row).await;
+                    (row.path, r)
                 }
             })
             .buffer_unordered(6)
             .collect()
             .await;
         let db = self.db();
-        for (p, ts, src) in &results {
-            db.set_remote_date(p, *ts, *src)?;
+        let mut resolved = 0;
+        for (p, r) in &results {
+            match r {
+                Some((ts, src)) => {
+                    db.set_remote_date(p, *ts, *src)?;
+                    resolved += 1;
+                }
+                None => db.date_read_failed(p)?,
+            }
         }
-        Ok(results.len() as u32)
+        Ok(resolved)
     }
 
     /// Local JPEG path of a PikPak item's thumbnail, generating and caching it if needed.
