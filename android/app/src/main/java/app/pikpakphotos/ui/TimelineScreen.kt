@@ -26,6 +26,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.runtime.mutableStateOf
@@ -264,38 +265,17 @@ private fun MediaCell(item: TimelineItem, selecting: Boolean, selected: Boolean,
 /** Bottom bar in selection mode. Save and Share are present but disabled until they are wired up. */
 @Composable
 fun SelectionBar(vm: AppViewModel, items: List<TimelineItem>, clear: () -> Unit) {
-    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val c = remember(items) { counts(items) }
     var confirmDelete by remember { mutableStateOf(false) }
-
-    // One system delete request per chunk of verified ids; they run one after another.
-    val queue = remember { mutableStateListOf<List<String>>() }
-    var removed by remember { mutableIntStateOf(0) }
-    var started by remember { mutableStateOf(false) }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
-        val chunk = queue.removeFirstOrNull()
-        if (res.resultCode == Activity.RESULT_OK && chunk != null) { vm.confirmDeleted(chunk); removed += chunk.size }
-        else queue.clear()
-        if (queue.isEmpty()) { vm.reportRemoval(removed); removed = 0; started = false; clear() }
-    }
-    LaunchedEffect(queue.size, started) {
-        queue.firstOrNull()?.let { chunk ->
-            val pi = MediaStore.createDeleteRequest(ctx.contentResolver, chunk.map(DeviceMedia::uriFor))
-            launcher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-        }
-    }
 
     Surface(tonalElevation = 3.dp) {
         Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
             BarButton(Icons.Outlined.DeleteOutline, "Remove from device", c.removable.size) {
                 scope.launch {
                     val verified = vm.removeFromDevice(items)
-                    // The bar hosts the system-dialog launcher, so the selection is cleared only after the last dialog.
-                    if (verified.isEmpty()) { vm.reportRemoval(0); clear(); return@launch }
-                    removed = 0
-                    started = true
-                    queue.addAll(verified.chunked(AppViewModel.CHUNK))
+                    clear()
+                    vm.startRemoval(verified)
                 }
             }
             BarButton(Icons.Outlined.CloudOff, "Delete from PikPak", c.deletable.size) { confirmDelete = true }
@@ -382,5 +362,26 @@ fun BadgeIcon(b: Badge, modifier: Modifier = Modifier) {
     val (icon, tint) = badgeIcon(b)
     Box(modifier.size(20.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.9f)), contentAlignment = Alignment.Center) {
         Icon(icon, badgeLabel(b), Modifier.size(14.dp), tint = tint)
+    }
+}
+
+/**
+ * Shows the system delete dialogs for the ViewModel's removal queue. Composed for the whole app session
+ * (not with the selection bar), so a dialog result is never lost when the selection empties.
+ */
+@Composable
+fun RemovalHost(vm: AppViewModel, chunk: List<String>?) {
+    val ctx = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        vm.onRemovalResult(res.resultCode == Activity.RESULT_OK)
+    }
+    // Survives recreation so a dialog that is already showing is not launched a second time.
+    var launched by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(chunk) {
+        if (chunk == null) { launched = 0; return@LaunchedEffect }
+        if (launched == chunk.hashCode()) return@LaunchedEffect
+        launched = chunk.hashCode()
+        val pi = MediaStore.createDeleteRequest(ctx.contentResolver, chunk.map(DeviceMedia::uriFor))
+        launcher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
     }
 }

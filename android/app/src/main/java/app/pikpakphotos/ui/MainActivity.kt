@@ -90,6 +90,7 @@ fun AppRoot(vm: AppViewModel) {
 
     // Lives here, not in TimelineScreen, so the scroll position survives the viewer and tab switches.
     val grid = rememberLazyGridState()
+    RemovalHost(vm, ui.removalChunk)
     var selection by remember { mutableStateOf(Selection()) }
     LaunchedEffect(ui.items) { if (selection.keys.isNotEmpty()) selection = selection.prune(ui.items) }
     val selectedItems = remember(selection.keys, ui.items) { ui.items.filter { it.key in selection.keys } }

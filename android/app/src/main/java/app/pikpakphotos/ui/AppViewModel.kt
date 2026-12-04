@@ -41,6 +41,8 @@ data class UiState(
     val settings: Settings? = null,
     val busy: String? = null,
     val message: String? = null,
+    /** Verified chunk whose system delete dialog is up or about to be shown. */
+    val removalChunk: List<String>? = null,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -203,7 +205,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Batch "Remove from device", step 1: of the selected items that are backed up on this phone, the local ids
      * whose PikPak copy is confirmed right now. The caller shows one system delete request for exactly these,
-     * calls [confirmDeleted] for what the system removed, then [reportRemoval].
+     * hands them to [startRemoval].
      */
     suspend fun removeFromDevice(items: List<TimelineItem>): List<String> = withContext(Dispatchers.IO) {
         val ids = counts(items).removable
@@ -216,10 +218,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         verified
     }
 
+    private val removalQueue = ArrayDeque<List<String>>()
+    private var removedInRemoval = 0
     private var skippedInRemoval = 0
 
-    fun reportRemoval(removed: Int) {
+    /** Step 2: queue the verified ids (in chunks) for system delete dialogs, shown one after another by the app root. */
+    fun startRemoval(verified: List<String>) {
+        removalQueue.clear()
+        removedInRemoval = 0
+        removalQueue.addAll(verified.chunked(CHUNK))
+        advanceRemoval()
+    }
+
+    /** Called with the result of the dialog for [ui].removalChunk. Only RESULT_OK confirms the chunk as deleted. */
+    fun onRemovalResult(ok: Boolean) {
+        val chunk = _ui.value.removalChunk ?: return
+        if (ok) { confirmDeleted(chunk); removedInRemoval += chunk.size } else removalQueue.clear()
+        advanceRemoval()
+    }
+
+    private fun advanceRemoval() {
+        val next = removalQueue.removeFirstOrNull()
+        _ui.update { it.copy(removalChunk = next) }
+        if (next != null) return
+        val removed = removedInRemoval
         val skipped = skippedInRemoval
+        removedInRemoval = 0
         skippedInRemoval = 0
         if (removed == 0 && skipped == 0) return
         val msg = "Removed $removed" + if (skipped > 0) "; $skipped no longer in PikPak, will back up again" else ""
