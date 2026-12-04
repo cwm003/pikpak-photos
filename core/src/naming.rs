@@ -52,6 +52,11 @@ pub fn with_suffix(name: &str, n: u32) -> String {
     }
 }
 
+/// Name without its last extension: `IMG_1 (2).HEIC` -> `IMG_1 (2)`; `README` -> `README`.
+pub fn stem(name: &str) -> &str {
+    name.rfind('.').map_or(name, |i| &name[..i])
+}
+
 pub fn meta_dir(root: &str) -> String {
     join(root, ".pikpak-photos")
 }
@@ -92,6 +97,9 @@ mod tests {
         assert_eq!(parent("/a"), "/");
         assert!(is_within("/a/b", "/a"));
         assert!(!is_within("/ab", "/a"));
+        assert_eq!(stem("IMG_1 (2).HEIC"), "IMG_1 (2)");
+        assert_eq!(stem("a.tar.gz"), "a.tar");
+        assert_eq!(stem("README"), "README");
     }
 
     #[test]

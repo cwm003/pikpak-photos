@@ -1,8 +1,11 @@
 //! SQLite index of device assets and PikPak items.
 
+use std::collections::{BTreeSet, HashSet};
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::Result;
+use crate::pairing;
 use crate::types::*;
 
 pub mod state {
@@ -419,25 +422,78 @@ impl Db {
     /// photo whose own PikPak copy is indexed. Returns the number of rows paired.
     pub fn backfill_explicit_pairs(&mut self) -> Result<u64> {
         let tx = self.conn.transaction()?;
+        let n = backfill_explicit_pairs_in(&tx)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Recompute Live Photo pairs in one transaction. `None` is the full pass; `Some(paths)` only
+    /// recomputes inferred pairs in the `(folder, stem)` groups of `paths`. Explicit pairs are never
+    /// replaced by inference; a pair whose still is no longer indexed is released. Returns the
+    /// number of videos paired by inference.
+    pub fn pair_remote(&mut self, scope: Option<&[String]>) -> Result<u64> {
+        let groups: Option<HashSet<(String, String)>> =
+            scope.map(|ps| ps.iter().map(|p| pairing::group_key(p, crate::naming::file_name(p))).collect());
+        if groups.as_ref().is_some_and(|g| g.is_empty()) {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
         let mut n = 0u64;
         {
-            let mut sel = tx.prepare(
-                "SELECT c.remote_path, m.remote_path FROM local_assets c
-                 JOIN local_assets m ON m.local_id=c.companion_of
-                 JOIN remote_items rm ON rm.path=m.remote_path
-                 JOIN remote_items rv ON rv.path=c.remote_path
-                 WHERE c.companion_of IS NOT NULL AND c.state IN ('verified','matched','deleted_local')
-                   AND rv.kind='video'",
-            )?;
-            let pairs: Vec<(String, String)> =
-                sel.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            let mut upd = tx.prepare("UPDATE remote_items SET paired_to=?2, pair_src='explicit' WHERE path=?1")?;
-            for (video, still) in pairs {
+            const CLEAR: &str = "UPDATE remote_items SET paired_to=NULL, pair_src=NULL
+                 WHERE (pair_src='inferred' OR (paired_to IS NOT NULL AND paired_to NOT IN (SELECT path FROM remote_items)))";
+            match &groups {
+                None => {
+                    tx.execute(CLEAR, [])?;
+                    backfill_explicit_pairs_in(&tx)?;
+                }
+                Some(g) => {
+                    let mut clear = tx.prepare(&format!("{CLEAR} AND path=?1"))?;
+                    for r in group_rows(&tx, g)? {
+                        clear.execute([&r.path])?;
+                    }
+                }
+            }
+            let rows = match &groups {
+                None => {
+                    let mut st = tx.prepare(&format!(
+                        "SELECT {REMOTE_COLS} FROM remote_items WHERE date_source IS NOT NULL AND date_source!='mtime'"
+                    ))?;
+                    let rows = st.query_map([], remote_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows
+                }
+                Some(g) => group_rows(&tx, g)?,
+            };
+            let targeted: HashSet<String> = tx
+                .prepare("SELECT DISTINCT paired_to FROM remote_items WHERE paired_to IS NOT NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let (mut stills, mut videos) = (vec![], vec![]);
+            for r in rows {
+                match r.kind {
+                    MediaKind::Photo if !targeted.contains(&r.path) => stills.push(candidate(r)),
+                    MediaKind::Video if r.paired_to.is_none() => videos.push(candidate(r)),
+                    _ => {}
+                }
+            }
+            let mut upd =
+                tx.prepare("UPDATE remote_items SET paired_to=?2, pair_src='inferred' WHERE path=?1 AND paired_to IS NULL")?;
+            for (video, still) in pairing::infer(&stills, &videos) {
                 n += upd.execute(params![video, still])? as u64;
             }
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// The app uploaded `video_path` as the Live Photo video of the still at `still_path`.
+    pub fn set_explicit_pair(&self, video_path: &str, still_path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE remote_items SET paired_to=?2, pair_src='explicit'
+             WHERE path=?1 AND kind='video' AND EXISTS (SELECT 1 FROM remote_items WHERE path=?2)",
+            params![video_path, still_path],
+        )?;
+        Ok(())
     }
 
     pub fn local(&self, local_id: &str) -> Result<Option<LocalRow>> {
@@ -624,6 +680,37 @@ impl Db {
             params![path, ts, src.as_str()],
         )?;
         Ok(())
+    }
+
+    /// Record what a header read found; `None` leaves the stored value alone.
+    pub fn set_remote_media_info(&self, path: &str, duration_ms: Option<u64>, motion_offset: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE remote_items SET duration_ms=COALESCE(?2, duration_ms), motion_offset=COALESCE(?3, motion_offset)
+             WHERE path=?1",
+            params![path, duration_ms.map(|d| d as i64), motion_offset],
+        )?;
+        Ok(())
+    }
+
+    /// Unprobed photos whose names hint at a Motion Photo (`.MP.jpg`, `MVIMG_`).
+    pub fn needs_motion_probe(&self, limit: u32) -> Result<Vec<RemoteRow>> {
+        // LIKE is only a prefilter ('_' is a wildcard); the hint rule decides, before the limit.
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {REMOTE_COLS} FROM remote_items WHERE kind='photo' AND motion_offset IS NULL
+               AND (name LIKE '%.mp.jp%' OR name LIKE 'mvimg%')
+             ORDER BY mtime DESC"
+        ))?;
+        let mut out = vec![];
+        for r in st.query_map([], remote_from_row)? {
+            if out.len() >= limit as usize {
+                break;
+            }
+            let r = r?;
+            if crate::motion::has_motion_name_hint(&r.name) {
+                out.push(r);
+            }
+        }
+        Ok(out)
     }
 
     pub fn set_remote_thumb(&self, path: &str, key: &str) -> Result<()> {
@@ -817,7 +904,7 @@ impl Db {
                      (SELECT 1 FROM backup_folders f WHERE f.local_folder_id=m.folder_id AND f.enabled=1)))
                UNION ALL
                SELECT 'r:'||path, NULL, path, name, kind, size, COALESCE(taken_at, mtime, 0), date_source, 'cloud'
-               FROM remote_items WHERE local_id IS NULL
+               FROM remote_items WHERE local_id IS NULL AND paired_to IS NULL
                  AND path NOT IN (SELECT remote_path FROM local_assets WHERE companion_of IS NOT NULL AND remote_path IS NOT NULL)
              ) WHERE taken_at < ?1 OR (taken_at = ?1 AND key < ?2)
              ORDER BY taken_at DESC, key DESC LIMIT ?3",
@@ -853,6 +940,60 @@ impl Db {
             None
         };
         Ok(TimelinePage { items, next })
+    }
+}
+
+/// Explicit pairs from `local_assets.companion_of`: PikPak videos uploaded as the companion of a
+/// backed-up photo whose own PikPak copy is indexed.
+fn backfill_explicit_pairs_in(tx: &Connection) -> Result<u64> {
+    let mut n = 0u64;
+    let mut sel = tx.prepare(
+        "SELECT c.remote_path, m.remote_path FROM local_assets c
+         JOIN local_assets m ON m.local_id=c.companion_of
+         JOIN remote_items rm ON rm.path=m.remote_path
+         JOIN remote_items rv ON rv.path=c.remote_path
+         WHERE c.companion_of IS NOT NULL AND c.state IN ('verified','matched','deleted_local')
+           AND rv.kind='video'",
+    )?;
+    let pairs: Vec<(String, String)> =
+        sel.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut upd = tx.prepare("UPDATE remote_items SET paired_to=?2, pair_src='explicit' WHERE path=?1")?;
+    for (video, still) in pairs {
+        n += upd.execute(params![video, still])? as u64;
+    }
+    Ok(n)
+}
+
+/// Rows in the given `(folder, lowercase stem)` groups.
+fn group_rows(tx: &Connection, groups: &HashSet<(String, String)>) -> Result<Vec<RemoteRow>> {
+    let parents: BTreeSet<&str> = groups.iter().map(|(p, _)| p.as_str()).collect();
+    // Exact prefix match (LIKE would treat '_' as a wildcard), direct children only.
+    let mut st = tx.prepare(&format!(
+        "SELECT {REMOTE_COLS} FROM remote_items
+         WHERE substr(path,1,length(?1))=?1 AND instr(substr(path,length(?1)+1),'/')=0"
+    ))?;
+    let mut out = vec![];
+    for parent in parents {
+        let prefix = if parent == "/" { "/".to_string() } else { format!("{parent}/") };
+        for r in st.query_map([&prefix], remote_from_row)? {
+            let r = r?;
+            if groups.contains(&pairing::group_key(&r.path, &r.name)) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn candidate(r: RemoteRow) -> pairing::Candidate {
+    pairing::Candidate {
+        path: r.path,
+        name: r.name,
+        kind: r.kind,
+        size: r.size,
+        taken_at: r.taken_at,
+        date_source: r.date_source,
+        duration_ms: r.duration_ms,
     }
 }
 
@@ -1001,6 +1142,98 @@ mod tests {
         db.upsert_local_assets("f", 2, &[input(1_600_000_000)]).unwrap();
         assert_eq!(remote_date(&db, "/b/a.jpg"), (Some(1_600_000_000), Some("device".into())));
         assert_eq!(remote_date(&db, "/x.jpg"), (Some(7), Some("exif".into())));
+    }
+
+    fn add(db: &Db, path: &str, kind: MediaKind, ts: i64, src: DateSource) {
+        let name = crate::naming::file_name(path);
+        db.upsert_remote(path, name, 1000, Some(1), None, kind, "scan", 1).unwrap();
+        db.set_remote_date(path, ts, src).unwrap();
+    }
+
+    fn pair_of(db: &Db, path: &str) -> (Option<String>, Option<String>) {
+        let r = db.remote(path).unwrap().unwrap();
+        (r.paired_to, r.pair_src)
+    }
+
+    fn inferred(still: &str) -> (Option<String>, Option<String>) {
+        (Some(still.into()), Some("inferred".into()))
+    }
+
+    #[test]
+    fn scoped_pass_only_touches_its_group() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = 1_700_000_000;
+        for g in ["A", "B"] {
+            add(&db, &format!("/c/IMG_{g}.HEIC"), MediaKind::Photo, t, DateSource::Exif);
+            add(&db, &format!("/c/IMG_{g}.MOV"), MediaKind::Video, t + 1, DateSource::VideoHeader);
+        }
+        assert_eq!(db.pair_remote(None).unwrap(), 2);
+        assert_eq!(pair_of(&db, "/c/IMG_A.MOV"), inferred("/c/IMG_A.HEIC"));
+        assert_eq!(pair_of(&db, "/c/IMG_B.MOV"), inferred("/c/IMG_B.HEIC"));
+
+        // Both videos turn out to be from another day; only group A is recomputed.
+        db.set_remote_date("/c/IMG_A.MOV", t + 86_400, DateSource::VideoHeader).unwrap();
+        db.set_remote_date("/c/IMG_B.MOV", t + 86_400, DateSource::VideoHeader).unwrap();
+        assert_eq!(db.pair_remote(Some(&["/c/IMG_A.HEIC".to_string()])).unwrap(), 0);
+        assert_eq!(pair_of(&db, "/c/IMG_A.MOV"), (None, None));
+        assert_eq!(pair_of(&db, "/c/IMG_B.MOV"), inferred("/c/IMG_B.HEIC"));
+        assert_eq!(db.pair_remote(Some(&[])).unwrap(), 0);
+        assert_eq!(pair_of(&db, "/c/IMG_B.MOV"), inferred("/c/IMG_B.HEIC"));
+
+        // Back in step: the scoped pass pairs A again; the full pass then clears B.
+        db.set_remote_date("/c/IMG_A.MOV", t, DateSource::VideoHeader).unwrap();
+        assert_eq!(db.pair_remote(Some(&["/c/IMG_A.MOV".to_string()])).unwrap(), 1);
+        assert_eq!(pair_of(&db, "/c/IMG_A.MOV"), inferred("/c/IMG_A.HEIC"));
+        assert_eq!(db.pair_remote(None).unwrap(), 1);
+        assert_eq!(pair_of(&db, "/c/IMG_B.MOV"), (None, None));
+    }
+
+    #[test]
+    fn explicit_pairs_survive_and_block_inference() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = 1_700_000_000;
+        add(&db, "/t/Camera/IMG_1.HEIC", MediaKind::Photo, t, DateSource::Exif);
+        add(&db, "/t/Camera/IMG_1.MOV", MediaKind::Video, t, DateSource::VideoHeader);
+        add(&db, "/r/Cam/IMG_1.MOV", MediaKind::Video, t, DateSource::Device);
+        db.set_explicit_pair("/r/Cam/IMG_1.MOV", "/t/Camera/IMG_1.HEIC").unwrap();
+        // The still already has its video, so the Takeout namesake stays a separate tile.
+        assert_eq!(db.pair_remote(None).unwrap(), 0);
+        assert_eq!(pair_of(&db, "/r/Cam/IMG_1.MOV"), (Some("/t/Camera/IMG_1.HEIC".into()), Some("explicit".into())));
+        assert_eq!(pair_of(&db, "/t/Camera/IMG_1.MOV"), (None, None));
+        // Not a video, or no such still: nothing recorded.
+        db.set_explicit_pair("/t/Camera/IMG_1.HEIC", "/t/Camera/IMG_1.HEIC").unwrap();
+        db.set_explicit_pair("/t/Camera/IMG_1.MOV", "/gone.HEIC").unwrap();
+        assert_eq!(pair_of(&db, "/t/Camera/IMG_1.HEIC"), (None, None));
+        assert_eq!(pair_of(&db, "/t/Camera/IMG_1.MOV"), (None, None));
+        // Still deleted outside the app: the next pass releases the video.
+        db.conn.execute("DELETE FROM remote_items WHERE path='/t/Camera/IMG_1.HEIC'", []).unwrap();
+        db.pair_remote(None).unwrap();
+        assert_eq!(pair_of(&db, "/r/Cam/IMG_1.MOV"), (None, None));
+    }
+
+    #[test]
+    fn media_info_and_motion_probe_queue() {
+        let db = Db::open_in_memory().unwrap();
+        for (p, k) in [
+            ("/c/PXL_1.MP.jpg", MediaKind::Photo),
+            ("/c/MVIMG_2.jpg", MediaKind::Photo),
+            ("/c/MVIMGX.jpg", MediaKind::Photo),
+            ("/c/IMG_3.jpg", MediaKind::Photo),
+            ("/c/MVIMG_4.mp4", MediaKind::Video),
+        ] {
+            db.upsert_remote(p, crate::naming::file_name(p), 10, Some(1), None, k, "scan", 1).unwrap();
+        }
+        let names = |db: &Db, n| db.needs_motion_probe(n).unwrap().into_iter().map(|r| r.name).collect::<Vec<_>>();
+        let mut all = names(&db, 10);
+        all.sort();
+        assert_eq!(all, ["MVIMG_2.jpg", "PXL_1.MP.jpg"]);
+        assert_eq!(names(&db, 1).len(), 1);
+        db.set_remote_media_info("/c/PXL_1.MP.jpg", None, Some(-1)).unwrap();
+        assert_eq!(names(&db, 10), ["MVIMG_2.jpg"]);
+        db.set_remote_media_info("/c/MVIMG_4.mp4", Some(2900), None).unwrap();
+        db.set_remote_media_info("/c/MVIMG_4.mp4", None, None).unwrap();
+        let v = db.remote("/c/MVIMG_4.mp4").unwrap().unwrap();
+        assert_eq!((v.duration_ms, v.motion_offset), (Some(2900), None));
     }
 
     #[test]

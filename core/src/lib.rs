@@ -11,6 +11,7 @@ pub mod index;
 pub mod media;
 pub mod motion;
 pub mod naming;
+pub mod pairing;
 #[doc(hidden)]
 pub mod testutil;
 pub mod types;

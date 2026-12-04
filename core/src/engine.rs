@@ -15,6 +15,7 @@ use crate::db::{self, state, Db, LocalRow, RemoteRow};
 use crate::error::{CoreError, Result};
 use crate::index::{IndexEntry, IndexFile, VERSION};
 use crate::media::{self, Container};
+use crate::motion;
 use crate::naming;
 use crate::types::*;
 
@@ -31,6 +32,14 @@ pub trait PlatformBridge: Send + Sync {
 const THUMB_PX: u32 = 512;
 const MAX_PHOTO_DOWNLOAD_FOR_THUMB: u64 = 80 * 1024 * 1024;
 const HEAD_BYTES: u64 = 256 * 1024;
+
+/// What one read of a PikPak item's head found.
+struct Resolved {
+    ts: i64,
+    src: DateSource,
+    duration_ms: Option<u64>,
+    motion_offset: Option<i64>,
+}
 
 #[derive(uniffi::Object)]
 pub struct Engine {
@@ -107,6 +116,12 @@ impl Engine {
                     let db = self.db();
                     db.record_backup(local, remote_path, e.modified_at)?;
                     db.set_local_state(&local.local_id, state::VERIFIED, Some(remote_path), None)?;
+                    // A Live Photo's video: record which still it belongs to.
+                    if let Some(main_id) = &local.companion_of {
+                        if let Some(still) = db.local(main_id)?.and_then(|m| m.remote_path) {
+                            db.set_explicit_pair(remote_path, &still)?;
+                        }
+                    }
                     return Ok(UploadOutcome::Verified);
                 }
             }
@@ -145,15 +160,30 @@ impl Engine {
         self.verify(&local, &ticket.remote_path).await
     }
 
+    /// Offset of a Motion Photo's embedded video, from a photo's `head`: -1 when checked and
+    /// none, `None` when the confirming read failed (not a check).
+    async fn probe_motion(&self, dav: &DavClient, row: &RemoteRow, head: &[u8]) -> Option<i64> {
+        let Some(off) = motion::embedded_video_offset(head, row.size) else { return Some(-1) };
+        match dav.get_range(&row.path, off, 8).await {
+            Ok(b) if motion::looks_like_mp4(&b) => Some(off as i64),
+            Ok(_) => Some(-1),
+            Err(e) => {
+                self.log(format!("motion {}: {e}", row.path));
+                None
+            }
+        }
+    }
+
     /// `None` when a read failed: the modified time is only a last resort for files that were
     /// read and carry no date, never a stand-in for a network or server error.
-    async fn resolve_date(&self, dav: &DavClient, row: &RemoteRow) -> Option<(i64, DateSource)> {
+    async fn resolve_date(&self, dav: &DavClient, row: &RemoteRow) -> Option<Resolved> {
         let tz = self.tz_offset.load(Ordering::Relaxed);
+        let date = |ts, src| Some(Resolved { ts, src, duration_ms: None, motion_offset: None });
         if let Some(sc) = &row.sidecar {
             match dav.get_bytes(sc).await {
                 Ok(bytes) => {
                     if let Some(ts) = dates::from_takeout_json(&bytes) {
-                        return Some((ts, DateSource::TakeoutSidecar));
+                        return date(ts, DateSource::TakeoutSidecar);
                     }
                 }
                 Err(CoreError::NotFound { .. }) => {}
@@ -164,7 +194,7 @@ impl Engine {
             }
         }
         if let Some(ts) = dates::from_file_name(&row.name, tz) {
-            return Some((ts, DateSource::FileName));
+            return date(ts, DateSource::FileName);
         }
         let head = match dav.get_range(&row.path, 0, HEAD_BYTES.min(row.size.max(1))).await {
             Ok(h) => h,
@@ -173,16 +203,25 @@ impl Engine {
                 return None;
             }
         };
+        let motion_offset = match row.kind {
+            MediaKind::Photo => self.probe_motion(dav, row, &head).await,
+            MediaKind::Video => None,
+        };
+        let mut duration_ms = None;
+        let mut found = None;
         match media::sniff(&head) {
             Container::IsoBmff => {
-                let r = dates::from_mp4(row.size, |off, n| {
+                let r = dates::mp4_header(row.size, |off, n| {
                     let dav = dav.clone();
                     let p = row.path.clone();
                     async move { dav.get_range(&p, off, n).await }
                 })
                 .await;
                 match r {
-                    Ok(Some(ts)) => return Some((ts, DateSource::VideoHeader)),
+                    Ok(Some(m)) => {
+                        duration_ms = m.duration_ms;
+                        found = m.created.map(|ts| (ts, DateSource::VideoHeader));
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         self.log(format!("date {}: {e}", row.path));
@@ -191,13 +230,10 @@ impl Engine {
                 }
             }
             Container::Other => {}
-            _ => {
-                if let Some(ts) = dates::from_exif(&head, tz) {
-                    return Some((ts, DateSource::Exif));
-                }
-            }
+            _ => found = dates::from_exif(&head, tz).map(|ts| (ts, DateSource::Exif)),
         }
-        Some((row.mtime.unwrap_or(0), DateSource::ModifiedTime))
+        let (ts, src) = found.unwrap_or((row.mtime.unwrap_or(0), DateSource::ModifiedTime));
+        Some(Resolved { ts, src, duration_ms, motion_offset })
     }
 
     async fn scan_tree(&self, dav: &DavClient, root: &str, gen: i64, meta: &str, report: &mut ScanReport) -> Result<()> {
@@ -729,14 +765,16 @@ impl Engine {
             db.touch_scan_root(r)?;
         }
         report.matched_local = self.db().match_local_to_remote()?;
+        self.db().pair_remote(None)?;
         Ok(report)
     }
 
-    /// Resolve capture dates for up to `limit` PikPak items. Returns how many were resolved.
+    /// Resolve capture dates for up to `limit` PikPak items, re-pairing just their groups, and
+    /// probe up to `limit` photos named like Motion Photos. Returns how many dates were resolved.
     pub async fn enrich_dates(&self, limit: u32) -> Result<u32> {
         let dav = self.dav()?;
         let rows = self.db().needs_date(limit)?;
-        let results: Vec<(String, Option<(i64, DateSource)>)> = stream::iter(rows)
+        let results: Vec<(String, Option<Resolved>)> = stream::iter(rows)
             .map(|row| {
                 let dav = dav.clone();
                 async move {
@@ -747,18 +785,49 @@ impl Engine {
             .buffer_unordered(6)
             .collect()
             .await;
-        let db = self.db();
-        let mut resolved = 0;
-        for (p, r) in &results {
-            match r {
-                Some((ts, src)) => {
-                    db.set_remote_date(p, *ts, *src)?;
-                    resolved += 1;
+        let mut resolved_paths = vec![];
+        {
+            let mut db = self.db();
+            for (p, r) in &results {
+                match r {
+                    Some(r) => {
+                        db.set_remote_date(p, r.ts, r.src)?;
+                        db.set_remote_media_info(p, r.duration_ms, r.motion_offset)?;
+                        resolved_paths.push(p.clone());
+                    }
+                    None => db.date_read_failed(p)?,
                 }
-                None => db.date_read_failed(p)?,
+            }
+            if !resolved_paths.is_empty() {
+                db.pair_remote(Some(&resolved_paths))?;
             }
         }
-        Ok(resolved)
+
+        let probes = self.db().needs_motion_probe(limit)?;
+        let found: Vec<(String, Option<i64>)> = stream::iter(probes)
+            .map(|row| {
+                let dav = dav.clone();
+                async move {
+                    let off = match dav.get_range(&row.path, 0, HEAD_BYTES.min(row.size.max(1))).await {
+                        Ok(head) => self.probe_motion(&dav, &row, &head).await,
+                        Err(e) => {
+                            self.log(format!("motion {}: {e}", row.path));
+                            None
+                        }
+                    };
+                    (row.path, off)
+                }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let db = self.db();
+        for (p, off) in found {
+            if off.is_some() {
+                db.set_remote_media_info(&p, None, off)?;
+            }
+        }
+        Ok(resolved_paths.len() as u32)
     }
 
     /// Local JPEG path of a PikPak item's thumbnail, generating and caching it if needed.

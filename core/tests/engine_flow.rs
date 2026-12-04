@@ -514,6 +514,51 @@ async fn live_photo_pairs() {
     assert_eq!(names, vec!["IMG_5.HEIC".to_string()], "only the unrelated file is left");
 }
 
+/// Takeout Live Photo (HEIC + MP4 taken together) shows as one tile; a same-named clip from
+/// another year stays its own tile.
+#[tokio::test(flavor = "multi_thread")]
+async fn takeout_live_pair_hidden_and_clip_kept() {
+    use chrono::TimeZone;
+    let server_dir = tempfile::tempdir().unwrap();
+    let app_dir = tempfile::tempdir().unwrap();
+    let srv = server_dir.path();
+    // The engine runs at UTC+0 and the EXIF date has no offset, so it reads as UTC like mvhd.
+    let utc = |y, mo, d, h| chrono::Utc.with_ymd_and_hms(y, mo, d, h, 0, 0).unwrap().timestamp();
+    let jpeg = pikpak_core::testutil::jpeg_with_exif_date;
+    write(srv, "Takeout/Camera/IMG_9.HEIC", &jpeg("2021:05:01 10:00:00"));
+    write(srv, "Takeout/Camera/IMG_9.MP4", &mp4_with_creation(utc(2021, 5, 1, 10)));
+    write(srv, "Takeout/Camera/IMG_1234.HEIC", &jpeg("2019:05:01 10:00:00"));
+    write(srv, "Takeout/Camera/IMG_1234.MOV", &mp4_with_creation(utc(2023, 5, 1, 10)));
+
+    let url = start_server(srv).await;
+    let engine = Engine::new(
+        app_dir.path().to_string_lossy().into(),
+        "phone".into(),
+        0,
+        Arc::new(FakePlatform { logs: Mutex::new(vec![]) }),
+    )
+    .unwrap();
+    engine
+        .configure_account(AccountConfig { server_url: url, username: "u".into(), password: "p".into() })
+        .unwrap();
+    engine.add_scan_root("/Takeout".into()).unwrap();
+    engine.scan_remote().await.unwrap();
+    let names = || {
+        let mut v: Vec<String> = engine.timeline(None, 100).unwrap().items.into_iter().map(|i| i.file_name).collect();
+        v.sort();
+        v
+    };
+    // No dates yet: nothing pairs.
+    assert_eq!(names(), ["IMG_1234.HEIC", "IMG_1234.MOV", "IMG_9.HEIC", "IMG_9.MP4"]);
+
+    assert_eq!(engine.enrich_dates(100).await.unwrap(), 4);
+    assert_eq!(names(), ["IMG_1234.HEIC", "IMG_1234.MOV", "IMG_9.HEIC"]);
+
+    // A rescan recomputes the same pairs.
+    engine.scan_remote().await.unwrap();
+    assert_eq!(names(), ["IMG_1234.HEIC", "IMG_1234.MOV", "IMG_9.HEIC"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn capture_dates_survive_fetch_errors_and_missing_device_dates() {
     let server_dir = tempfile::tempdir().unwrap();
