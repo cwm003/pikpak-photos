@@ -1,7 +1,42 @@
 package app.pikpakphotos.ui
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.border
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import android.provider.MediaStore
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
@@ -77,9 +112,45 @@ fun TimelineScreen(
     grid: LazyGridState,
     returnTo: String?,
     onReturned: () -> Unit,
+    selection: Selection,
+    updateSelection: ((Selection) -> Selection) -> Unit,
     onOpen: (TimelineItem) -> Unit,
 ) {
     val cells = remember(ui.items) { group(ui.items) }
+    val zone = remember { ZoneId.systemDefault() }
+    val selecting = selection.keys.isNotEmpty()
+    val scope = rememberCoroutineScope()
+    BackHandler(enabled = selecting) { updateSelection { Selection() } }
+    // Cell index -> index into ui.items (-1 for day headers), for mapping touch positions to items.
+    val cellToItem = remember(cells) {
+        var n = 0
+        IntArray(cells.size) { if (cells[it] is Cell.Media) n++ else -1 }
+    }
+    val dayKeys = remember(ui.items) {
+        ui.items.groupBy({ Instant.ofEpochSecond(it.takenAt).atZone(zone).toLocalDate() }, { it.key })
+    }
+    val itemsNow by rememberUpdatedState(ui.items)
+    val cellToItemNow by rememberUpdatedState(cellToItem)
+    var dragPos by remember { mutableStateOf<Offset?>(null) }
+    var dragging by remember { mutableStateOf(false) }
+    fun hit(p: Offset): Int? {
+        val info = grid.layoutInfo.visibleItemsInfo.firstOrNull {
+            p.x >= it.offset.x && p.x < it.offset.x + it.size.width && p.y >= it.offset.y && p.y < it.offset.y + it.size.height
+        } ?: return null
+        return cellToItemNow.getOrNull(info.index)?.takeIf { it >= 0 }
+    }
+    val edge = with(androidx.compose.ui.platform.LocalDensity.current) { 60.dp.toPx() }
+    val step = with(androidx.compose.ui.platform.LocalDensity.current) { 14.dp.toPx() }
+    // Auto-scroll while the finger is held near the top or bottom edge during a drag-select.
+    LaunchedEffect(dragPos != null) {
+        while (dragPos != null) {
+            val p = dragPos ?: break
+            val h = grid.layoutInfo.viewportSize.height
+            if (p.y < edge) grid.scrollBy(-step) else if (p.y > h - edge) grid.scrollBy(step)
+            hit(p)?.let { i -> updateSelection { it.dragTo(i, itemsNow) } }
+            withFrameNanos { }
+        }
+    }
     // Back from the viewer: if it was swiped to an item that is off screen, bring that item into view.
     LaunchedEffect(returnTo, cells) {
         val key = returnTo ?: return@LaunchedEffect
@@ -93,6 +164,12 @@ fun TimelineScreen(
     LaunchedEffect(nearEnd, ui.items.size) { if (nearEnd && !ui.endReached) vm.loadMore() }
 
     Column(Modifier.fillMaxSize()) {
+        if (selecting) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { updateSelection { Selection() } }) { Icon(Icons.Filled.Close, "Cancel selection") }
+                Text("${selection.keys.size} selected", style = MaterialTheme.typography.titleMedium)
+            }
+        }
         ui.busy?.let {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
@@ -107,7 +184,21 @@ fun TimelineScreen(
         LazyVerticalGrid(
             columns = GridCells.Adaptive(96.dp),
             state = grid,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { pos ->
+                        val i = hit(pos)
+                        dragging = i != null
+                        if (i != null) { updateSelection { it.beginDrag(i, itemsNow) }; dragPos = pos }
+                    },
+                    onDrag = { change, _ ->
+                        change.consume()
+                        if (dragging) dragPos = change.position
+                    },
+                    onDragEnd = { dragging = false; dragPos = null },
+                    onDragCancel = { dragging = false; dragPos = null },
+                )
+            },
         ) {
             items(
                 count = cells.size,
@@ -116,12 +207,32 @@ fun TimelineScreen(
                 contentType = { i -> if (cells[i] is Cell.Header) 0 else 1 },
             ) { i ->
                 when (val c = cells[i]) {
-                    is Cell.Header -> Text(
-                        c.day.format(fmt),
-                        Modifier.padding(start = 12.dp, top = 16.dp, bottom = 6.dp),
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    is Cell.Media -> MediaCell(c.item) { onOpen(c.item) }
+                    is Cell.Header -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            c.day.format(fmt),
+                            Modifier.weight(1f).padding(start = 12.dp, top = 16.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        if (selecting) {
+                            val keys = dayKeys[c.day].orEmpty()
+                            val all = keys.isNotEmpty() && selection.keys.containsAll(keys)
+                            IconButton(onClick = {
+                                scope.launch {
+                                    vm.loadThroughDay(c.day, zone)
+                                    updateSelection { it.toggleDay(c.day, vm.ui.value.items, zone) }
+                                }
+                            }) {
+                                Icon(
+                                    if (all) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                    if (all) "Deselect day" else "Select day",
+                                    tint = if (all) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    is Cell.Media -> MediaCell(c.item, selecting, c.item.key in selection.keys) {
+                        if (selecting) updateSelection { it.toggle(c.item.key) } else onOpen(c.item)
+                    }
                 }
             }
         }
@@ -129,7 +240,7 @@ fun TimelineScreen(
 }
 
 @Composable
-private fun MediaCell(item: TimelineItem, onClick: () -> Unit) {
+private fun MediaCell(item: TimelineItem, selecting: Boolean, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier.padding(1.dp).aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant).clickable(onClick = onClick),
     ) {
@@ -138,6 +249,93 @@ private fun MediaCell(item: TimelineItem, onClick: () -> Unit) {
             Icon(Icons.Filled.PlayCircle, null, Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp), tint = Color.White)
         }
         BadgeIcon(item.badge, Modifier.align(Alignment.BottomEnd).padding(4.dp))
+        if (selected) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)))
+        if (selecting) {
+            Icon(
+                if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                if (selected) "Selected" else "Not selected",
+                Modifier.align(Alignment.TopStart).padding(4.dp).size(22.dp),
+                tint = if (selected) MaterialTheme.colorScheme.primary else Color.White,
+            )
+        }
+    }
+}
+
+/** Bottom bar in selection mode. Save and Share are present but disabled until they are wired up. */
+@Composable
+fun SelectionBar(vm: AppViewModel, items: List<TimelineItem>, clear: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val c = remember(items) { counts(items) }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    // One system delete request per chunk of verified ids; they run one after another.
+    val queue = remember { mutableStateListOf<List<String>>() }
+    var removed by remember { mutableIntStateOf(0) }
+    var started by remember { mutableStateOf(false) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        val chunk = queue.removeFirstOrNull()
+        if (res.resultCode == Activity.RESULT_OK && chunk != null) { vm.confirmDeleted(chunk); removed += chunk.size }
+        else queue.clear()
+        if (queue.isEmpty()) { vm.reportRemoval(removed); removed = 0; started = false; clear() }
+    }
+    LaunchedEffect(queue.size, started) {
+        queue.firstOrNull()?.let { chunk ->
+            val pi = MediaStore.createDeleteRequest(ctx.contentResolver, chunk.map(DeviceMedia::uriFor))
+            launcher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+        }
+    }
+
+    Surface(tonalElevation = 3.dp) {
+        Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+            BarButton(Icons.Outlined.DeleteOutline, "Remove from device", c.removable.size) {
+                scope.launch {
+                    val verified = vm.removeFromDevice(items)
+                    // The bar hosts the system-dialog launcher, so the selection is cleared only after the last dialog.
+                    if (verified.isEmpty()) { vm.reportRemoval(0); clear(); return@launch }
+                    removed = 0
+                    started = true
+                    queue.addAll(verified.chunked(AppViewModel.CHUNK))
+                }
+            }
+            BarButton(Icons.Outlined.CloudOff, "Delete from PikPak", c.deletable.size) { confirmDelete = true }
+            BarButton(Icons.Outlined.Download, "Save", c.savable.size, enabled = false) {}
+            BarButton(Icons.Outlined.Share, "Share", c.shareable.size, enabled = false) {}
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete ${c.deletable.size} items from PikPak?") },
+            text = {
+                Text(
+                    buildList {
+                        if (c.onlyCopy > 0) add("${c.onlyCopy} are the only copy.")
+                        if (c.phoneCopyStays > 0) add("${c.phoneCopyStays} stay on this phone and won't be backed up again.")
+                    }.joinToString("\n"),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    vm.deleteFromPikPak(c.deletable)
+                    clear()
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun BarButton(icon: ImageVector, label: String, count: Int, enabled: Boolean = true, onClick: () -> Unit) {
+    val on = enabled && count > 0
+    TextButton(onClick = onClick, enabled = on) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, null)
+            Text("$label ($count)", style = MaterialTheme.typography.labelSmall, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        }
     }
 }
 

@@ -25,6 +25,7 @@ object Core {
         }
         val dir = File(ctx.filesDir, "core").apply { mkdirs() }
         val engine = Engine(dir.absolutePath, deviceId, tzOffsetSeconds(), AndroidPlatform(ctx))
+        engine.setCacheDir(File(ctx.cacheDir, "core").absolutePath)
         CredentialStore(ctx).load()?.let { engine.configureAccount(it) }
         return engine
     }

@@ -90,6 +90,9 @@ fun AppRoot(vm: AppViewModel) {
 
     // Lives here, not in TimelineScreen, so the scroll position survives the viewer and tab switches.
     val grid = rememberLazyGridState()
+    var selection by remember { mutableStateOf(Selection()) }
+    LaunchedEffect(ui.items) { if (selection.keys.isNotEmpty()) selection = selection.prune(ui.items) }
+    val selectedItems = remember(selection.keys, ui.items) { ui.items.filter { it.key in selection.keys } }
 
     viewing?.let { index ->
         ViewerScreen(vm, ui.items, index, onClose = { last ->
@@ -102,6 +105,10 @@ fun AppRoot(vm: AppViewModel) {
     Scaffold(
         snackbarHost = { SnackbarHost(snack) },
         bottomBar = {
+            if (tab == 0 && selection.keys.isNotEmpty()) {
+                SelectionBar(vm, selectedItems) { selection = Selection() }
+                return@Scaffold
+            }
             NavigationBar {
                 NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Outlined.PhotoLibrary, null) }, label = { Text("Photos") })
                 NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Outlined.Backup, null) }, label = { Text("Backup") })
@@ -112,7 +119,7 @@ fun AppRoot(vm: AppViewModel) {
         Column(Modifier.padding(pad).fillMaxSize()) {
             if (!ui.hasMediaPermission) PermissionBanner(vm)
             when (tab) {
-                0 -> TimelineScreen(vm, ui, grid, returnTo, { returnTo = null }) { item: TimelineItem -> viewing = ui.items.indexOf(item) }
+                0 -> TimelineScreen(vm, ui, grid, returnTo, { returnTo = null }, selection, { f -> selection = f(selection) }) { item: TimelineItem -> viewing = ui.items.indexOf(item) }
                 1 -> BackupScreen(vm, ui)
                 else -> SettingsScreen(vm, ui)
             }

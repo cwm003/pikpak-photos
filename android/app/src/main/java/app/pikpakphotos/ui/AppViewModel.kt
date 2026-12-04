@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.ZoneId
 import uniffi.pikpak_core.AccountConfig
 import uniffi.pikpak_core.BackupFolder
 import uniffi.pikpak_core.BackupStatus
@@ -198,6 +200,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         reloadTimeline()
     }
 
+    /**
+     * Batch "Remove from device", step 1: of the selected items that are backed up on this phone, the local ids
+     * whose PikPak copy is confirmed right now. The caller shows one system delete request for exactly these,
+     * calls [confirmDeleted] for what the system removed, then [reportRemoval].
+     */
+    suspend fun removeFromDevice(items: List<TimelineItem>): List<String> = withContext(Dispatchers.IO) {
+        val ids = counts(items).removable
+        if (ids.isEmpty()) return@withContext emptyList()
+        val verified = runCatching { ids.chunked(CHUNK).flatMap { engine.verifyForDelete(it) } }
+            .onFailure { e -> _ui.update { it.copy(message = "Could not check PikPak: ${e.message}") } }
+            .getOrDefault(emptyList())
+        skippedInRemoval = ids.size - verified.size
+        if (verified.size < ids.size) { refreshStatus(); reloadTimeline() }
+        verified
+    }
+
+    private var skippedInRemoval = 0
+
+    fun reportRemoval(removed: Int) {
+        val skipped = skippedInRemoval
+        skippedInRemoval = 0
+        if (removed == 0 && skipped == 0) return
+        val msg = "Removed $removed" + if (skipped > 0) "; $skipped no longer in PikPak, will back up again" else ""
+        _ui.update { it.copy(message = msg) }
+    }
+
+    /** Pages in more of the timeline until [day] is fully loaded (or the end is reached). */
+    suspend fun loadThroughDay(day: LocalDate, zone: ZoneId) = withContext(Dispatchers.IO) {
+        while (!isDayComplete(day, _ui.value.items, _ui.value.endReached, zone)) {
+            val c = cursor ?: break
+            if (loadingMore) { delay(50); continue }
+            loadingMore = true
+            try {
+                val page = engine.timeline(c, PAGE.toUInt())
+                cursor = page.next
+                _ui.update { it.copy(items = it.items + page.items, endReached = page.next == null) }
+            } finally { loadingMore = false }
+        }
+    }
+
     fun deleteFromPikPak(paths: List<String>) = viewModelScope.launch(Dispatchers.IO) {
         val err = runCatching { engine.deleteRemote(paths) }.exceptionOrNull()
         _ui.update { it.copy(message = err?.message ?: "Deleted from PikPak") }
@@ -242,5 +284,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val PAGE = 600
+        const val CHUNK = 500
     }
 }
