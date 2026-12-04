@@ -925,6 +925,8 @@ impl Engine {
                 t: r.taken_at,
                 ds: r.date_source.map(|d| d.as_str().to_string()),
                 th: r.thumb_key,
+                mo: r.motion_offset,
+                pt: if r.pair_src.as_deref() == Some("explicit") { r.paired_to } else { None },
             })
             .collect();
         let n = entries.len() as u32;
@@ -963,6 +965,7 @@ impl Engine {
                 }
             }
         }
+        self.db().pair_remote(None)?;
         Ok(merged)
     }
 

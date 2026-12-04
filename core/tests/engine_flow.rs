@@ -573,6 +573,66 @@ async fn takeout_live_pair_hidden_and_clip_kept() {
     assert!(!srv.join("Takeout/Camera/IMG_9.HEIC").exists());
 }
 
+/// An explicit Live Photo pair (still matched to a Takeout file, clip uploaded by the app) that
+/// inference cannot see reaches a second phone through the sidecar index.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_phone_gets_explicit_pair() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let dev_dir = tempfile::tempdir().unwrap();
+    let srv = server_dir.path();
+    // No EXIF date: inference can never pair this file.
+    write(srv, "Takeout/Camera/IMG_1.HEIC", b"live-photo-still");
+    let url = start_server(srv).await;
+    let account = || AccountConfig { server_url: url.clone(), username: "u".into(), password: "p".into() };
+    let new_engine = |dir: &Path, id: &str| {
+        let e = Engine::new(
+            dir.to_string_lossy().into(),
+            id.into(),
+            0,
+            Arc::new(FakePlatform { logs: Mutex::new(vec![]) }),
+        )
+        .unwrap();
+        e.configure_account(account()).unwrap();
+        e
+    };
+
+    let app1 = tempfile::tempdir().unwrap();
+    let one = new_engine(app1.path(), "phone-1");
+    one.set_backup_folder(BackupFolder { local_folder_id: "lib".into(), local_name: "All".into(), remote_name: "Cam".into(), enabled: true })
+        .unwrap();
+    one.add_scan_root("/Takeout".into()).unwrap();
+    let mov = write(dev_dir.path(), "IMG_1.MOV", b"live-photo-motion-video");
+    let still = asset("L", "IMG_1.HEIC", 16, 1_700_000_000);
+    let motion = LocalAssetInput {
+        kind: MediaKind::Video,
+        companion_of: Some("L".into()),
+        ..asset("L#live", "IMG_1.MOV", 23, 1_700_000_000)
+    };
+    let gen = one.begin_local_sync().unwrap();
+    one.add_local_assets("lib".into(), gen, vec![still, motion]).unwrap();
+    one.finish_local_sync("lib".into(), gen).unwrap();
+    one.scan_remote().await.unwrap(); // the still matches the Takeout file
+    let t = one.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1, "only the clip uploads: {t:?}");
+    assert_eq!(t[0].remote_path, "/PikPak Photos/Cam/IMG_1.MOV");
+    assert_eq!(one.execute_upload(t[0].clone(), mov.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+    one.push_index().await.unwrap();
+
+    let app2 = tempfile::tempdir().unwrap();
+    let two = new_engine(app2.path(), "phone-2");
+    two.add_scan_root("/Takeout".into()).unwrap();
+    two.scan_remote().await.unwrap();
+    assert!(two.pull_index().await.unwrap() > 0);
+    let items = two.timeline(None, 100).unwrap().items;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].file_name, "IMG_1.HEIC");
+    assert!(items[0].motion);
+
+    two.delete_remote(vec!["/Takeout/Camera/IMG_1.HEIC".into()]).await.unwrap();
+    assert!(!srv.join("Takeout/Camera/IMG_1.HEIC").exists());
+    assert!(!srv.join("PikPak Photos/Cam/IMG_1.MOV").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn capture_dates_survive_fetch_errors_and_missing_device_dates() {
     let server_dir = tempfile::tempdir().unwrap();

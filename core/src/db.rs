@@ -836,7 +836,8 @@ impl Db {
     pub fn remote_rows_for_index(&self) -> Result<Vec<RemoteRow>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {REMOTE_COLS} FROM remote_items
-             WHERE (date_source IS NOT NULL AND date_source!='mtime') OR thumb_key IS NOT NULL"
+             WHERE (date_source IS NOT NULL AND date_source!='mtime') OR thumb_key IS NOT NULL
+                OR motion_offset IS NOT NULL OR pair_src='explicit'"
         ))?;
         let rows = st.query_map([], remote_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -884,16 +885,38 @@ impl Db {
             .is_some())
     }
 
-    /// Fill missing date/thumbnail from another device's index entry.
+    /// Fill missing date/thumbnail/motion offset from another device's index entry, and adopt its
+    /// explicit Live Photo pair unless this row already has one.
     pub fn merge_index_entry(&self, e: &crate::index::IndexEntry) -> Result<bool> {
-        let n = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE remote_items SET
                taken_at = CASE WHEN (date_source IS NULL OR date_source='mtime') AND ?3 IS NOT NULL THEN ?3 ELSE taken_at END,
                date_source = CASE WHEN (date_source IS NULL OR date_source='mtime') AND ?3 IS NOT NULL THEN ?4 ELSE date_source END,
-               thumb_key = COALESCE(thumb_key, ?5)
+               thumb_key = COALESCE(thumb_key, ?5),
+               motion_offset = COALESCE(motion_offset, ?6)
              WHERE path=?1 AND size=?2",
-            params![e.p, e.s as i64, e.t, e.ds, e.th],
+            params![e.p, e.s as i64, e.t, e.ds, e.th, e.mo],
         )?;
+        if n > 0 {
+            if let Some(still) = &e.pt {
+                let paired = tx.execute(
+                    "UPDATE remote_items SET paired_to=?3, pair_src='explicit'
+                     WHERE path=?1 AND size=?2 AND kind='video' AND (pair_src IS NULL OR pair_src='inferred')
+                       AND EXISTS (SELECT 1 FROM remote_items WHERE path=?3)",
+                    params![e.p, e.s as i64, still],
+                )?;
+                if paired > 0 {
+                    // A still never has an inferred and an explicit video at once.
+                    tx.execute(
+                        "UPDATE remote_items SET paired_to=NULL, pair_src=NULL
+                         WHERE paired_to=?2 AND pair_src='inferred' AND path!=?1",
+                        params![e.p, still],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 
