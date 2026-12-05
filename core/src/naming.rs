@@ -52,6 +52,14 @@ pub fn with_suffix(name: &str, n: u32) -> String {
     }
 }
 
+/// Where an upload's bytes go before they are moved to `path`: `IMG_1.jpg` ->
+/// `IMG_1.jpg.upload-<token>`. Not hidden: PikPak's WebDAV drops PUTs to names starting with '.'.
+/// A fresh token per try matters: an interrupted PUT leaves a hidden placeholder that keeps its
+/// name taken, so a retry under the same name would be stored as `name(1)`.
+pub fn upload_temp_path(path: &str, token: &str) -> String {
+    format!("{}.upload-{token}", normalize(path))
+}
+
 /// Name without its last extension: `IMG_1 (2).HEIC` -> `IMG_1 (2)`; `README` -> `README`.
 pub fn stem(name: &str) -> &str {
     name.rfind('.').map_or(name, |i| &name[..i])
@@ -100,6 +108,7 @@ mod tests {
         assert_eq!(stem("IMG_1 (2).HEIC"), "IMG_1 (2)");
         assert_eq!(stem("a.tar.gz"), "a.tar");
         assert_eq!(stem("README"), "README");
+        assert_eq!(upload_temp_path("/a/IMG_1.jpg", "9f3c"), "/a/IMG_1.jpg.upload-9f3c");
     }
 
     #[test]

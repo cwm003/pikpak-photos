@@ -94,3 +94,38 @@ async fn probe_pikpak_webdav() {
     assert!(dav.stat(&remote).await.unwrap().is_none());
     dav.delete(&format!("{dir}/nested")).await.unwrap();
 }
+
+/// Uploads go to a throwaway name and are then moved into place (see `naming::upload_temp_path`).
+/// Checks the two things that relies on: MOVE renames for real, and MOVE never replaces a taken
+/// name. (Not exercised here, to keep the account clean: an interrupted PUT leaves a hidden
+/// placeholder WebDAV cannot see or delete, and a later PUT to that name is stored as `name(1)`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn move_into_place_on_pikpak() {
+    let Some(env) = env() else {
+        eprintln!("skipped: PikPak credentials not set in .env");
+        return;
+    };
+    let url = env.get("PIKPAK_DAV_URL").cloned().unwrap_or("https://dav.pikpak.ai".into());
+    let dir = env.get("PIKPAK_DAV_TEST_DIR").cloned().unwrap_or("/test/pikpak-photos-it".into());
+    assert!(dir.trim_matches('/').contains('/') || dir.contains("test"), "refusing non-scratch dir {dir}");
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dav = DavClient::new(&url, &env["PIKPAK_DAV_USER"], &env["PIKPAK_DAV_PASS"]).unwrap();
+    let dir = format!("{dir}/move-{}", std::process::id());
+    dav.mkdir_p(&dir).await.expect("MKCOL");
+
+    let fin = format!("{dir}/clip.mp4");
+    let tmp1 = pikpak_core::naming::upload_temp_path(&fin, "t1");
+    dav.put_bytes(&tmp1, vec![1; 1000]).await.expect("PUT temp");
+    dav.move_to(&tmp1, &fin).await.expect("MOVE into place");
+    assert_eq!(dav.stat(&fin).await.unwrap().expect("moved").size, 1000);
+
+    let tmp2 = pikpak_core::naming::upload_temp_path(&fin, "t2");
+    dav.put_bytes(&tmp2, vec![2; 10]).await.expect("PUT temp 2");
+    let err = dav.move_to(&tmp2, &fin).await.expect_err("MOVE onto a taken name must fail");
+    eprintln!("MOVE onto taken name: {err}");
+    assert_eq!(dav.stat(&fin).await.unwrap().expect("still there").size, 1000, "not replaced");
+
+    dav.delete(&tmp2).await.unwrap();
+    dav.delete(&fin).await.unwrap();
+    dav.delete(&dir).await.unwrap();
+}

@@ -989,6 +989,88 @@ async fn rate_limited_upload_is_not_an_attempt_and_cools_down() {
     assert_eq!(engine.execute_upload(t[0].clone(), file.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
 }
 
+fn plain_http() -> reqwest::Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::new()
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+    v.sort();
+    v
+}
+
+/// PikPak keeps a hidden placeholder under the name of an interrupted PUT, and a later PUT to that
+/// name lands as `name(1)`. So bytes go to a throwaway name first and are then moved into place.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_goes_to_temp_name_then_moves_into_place() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (engine, ticket) = one_photo_backup(server_dir.path(), app_dir.path(), Arc::new(AtomicU32::new(0))).await;
+    assert_eq!(ticket.remote_path, "/PikPak Photos/Camera/IMG_1.JPG");
+    assert!(ticket.request.url.contains("/PikPak%20Photos/Camera/IMG_1.JPG.upload-"), "{}", ticket.request.url);
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+
+    let out = engine.execute_upload(ticket, file.to_string_lossy().into()).await.unwrap();
+    assert_eq!(out, UploadOutcome::Verified);
+    let cam = server_dir.path().join("PikPak Photos/Camera");
+    assert_eq!(names_in(&cam), vec!["IMG_1.JPG"], "no temp file left behind");
+    assert_eq!(std::fs::read(cam.join("IMG_1.JPG")).unwrap(), b"123456789");
+}
+
+/// The chosen name was free when the ticket was made but is taken by the time the upload ends
+/// (on PikPak: a hidden placeholder from an earlier, interrupted upload). The move must not
+/// overwrite it; the upload takes the next free name instead and records that path.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_takes_next_name_when_final_name_is_taken() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (engine, ticket) = one_photo_backup(server_dir.path(), app_dir.path(), Arc::new(AtomicU32::new(0))).await;
+    let cam = server_dir.path().join("PikPak Photos/Camera");
+    std::fs::write(cam.join("IMG_1.JPG"), b"someone else").unwrap();
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+
+    let out = engine.execute_upload(ticket, file.to_string_lossy().into()).await.unwrap();
+    assert_eq!(out, UploadOutcome::Verified);
+    assert_eq!(names_in(&cam), vec!["IMG_1 (2).JPG", "IMG_1.JPG"]);
+    assert_eq!(std::fs::read(cam.join("IMG_1.JPG")).unwrap(), b"someone else");
+    assert_eq!(std::fs::read(cam.join("IMG_1 (2).JPG")).unwrap(), b"123456789");
+    let c = rusqlite::Connection::open(app_dir.path().join("index.sqlite")).unwrap();
+    let path: String = c.query_row("SELECT remote_path FROM local_assets WHERE local_id='P'", [], |r| r.get(0)).unwrap();
+    assert_eq!(path, "/PikPak Photos/Camera/IMG_1 (2).JPG");
+}
+
+/// iOS runs the PUT itself from `ticket.request`, then reports back.
+#[tokio::test(flavor = "multi_thread")]
+async fn external_upload_is_moved_into_place() {
+    let (server_dir, app_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (engine, ticket) = one_photo_backup(server_dir.path(), app_dir.path(), Arc::new(AtomicU32::new(0))).await;
+    let mut req = plain_http().put(&ticket.request.url).body(b"123456789".to_vec());
+    for (k, v) in &ticket.request.headers {
+        req = req.header(k, v);
+    }
+    let status = req.send().await.unwrap().status().as_u16();
+
+    let out = engine.complete_external_upload("P".into(), status, 9).await.unwrap();
+    assert_eq!(out, UploadOutcome::Verified);
+    let cam = server_dir.path().join("PikPak Photos/Camera");
+    assert_eq!(names_in(&cam), vec!["IMG_1.JPG"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_upload_leaves_no_temp_file() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (engine, ticket) = one_photo_backup(server_dir.path(), app_dir.path(), Arc::new(AtomicU32::new(0))).await;
+    // The PUT lands, but the platform reports a failure (e.g. the response was lost).
+    let mut req = plain_http().put(&ticket.request.url).body(b"123456789".to_vec());
+    for (k, v) in &ticket.request.headers {
+        req = req.header(k, v);
+    }
+    req.send().await.unwrap();
+    let out = engine.complete_external_upload("P".into(), 500, 0).await.unwrap();
+    assert_eq!(out, UploadOutcome::Failed);
+    assert!(names_in(&server_dir.path().join("PikPak Photos/Camera")).is_empty());
+    let _ = dev_dir;
+}
+
 #[test]
 fn upload_concurrency_is_four() {
     assert_eq!(pikpak_core::upload_concurrency(), 4);

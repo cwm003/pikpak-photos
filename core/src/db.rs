@@ -211,6 +211,12 @@ impl Db {
         if !has_local_motion {
             conn.execute_batch("ALTER TABLE local_assets ADD COLUMN motion_offset INTEGER;")?;
         }
+        let has_upload_path: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('local_assets') WHERE name='upload_path'")?
+            .exists([])?;
+        if !has_upload_path {
+            conn.execute_batch("ALTER TABLE local_assets ADD COLUMN upload_path TEXT;")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS ri_paired ON remote_items(paired_to);",
         )?;
@@ -573,6 +579,20 @@ impl Db {
             params![local_id, FAILED, error, now()],
         )?;
         Ok(())
+    }
+
+    /// Where the current upload's bytes go before they are moved to `remote_path`.
+    pub fn set_upload_path(&self, local_id: &str, path: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE local_assets SET upload_path=?2 WHERE local_id=?1", params![local_id, path])?;
+        Ok(())
+    }
+
+    pub fn upload_path(&self, local_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT upload_path FROM local_assets WHERE local_id=?1", [local_id], |r| r.get(0))
+            .optional()?
+            .flatten())
     }
 
     pub fn reset_stale_uploads(&self) -> Result<u64> {

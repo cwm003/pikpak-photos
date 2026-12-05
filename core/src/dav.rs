@@ -1,4 +1,4 @@
-//! Minimal WebDAV client: PROPFIND, MKCOL, PUT (streaming), ranged GET, DELETE.
+//! Minimal WebDAV client: PROPFIND, MKCOL, PUT (streaming), MOVE, ranged GET, DELETE.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -326,6 +326,18 @@ impl DavClient {
         drop(f);
         tokio::fs::rename(&tmp, dest).await?;
         Ok(n)
+    }
+
+    /// Rename `from` to `to`, never replacing an existing `to`. PikPak answers 500 rather than
+    /// 412 when `to` is taken, including by a hidden placeholder of an interrupted upload.
+    pub async fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        let rb = self
+            .req(Method::from_bytes(b"MOVE").unwrap(), from)
+            .header("Destination", self.url(to))
+            .header("Overwrite", "F")
+            .timeout(Duration::from_secs(60));
+        let resp = self.send_patiently(rb).await?;
+        Self::check(&resp, "MOVE", from)
     }
 
     pub async fn delete(&self, path: &str) -> Result<()> {

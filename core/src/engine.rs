@@ -251,23 +251,96 @@ impl Engine {
         } else {
             local
         };
+        let put_path = self.db().upload_path(&ticket.local_id)?;
+        let put_path = put_path.unwrap_or_else(|| ticket.remote_path.clone());
         let mut attempt = 0;
         loop {
             use tokio::io::AsyncSeekExt;
             // A sent body is used up: each try reads the file again from the start.
             let mut body = f.try_clone().await?;
             body.seek(std::io::SeekFrom::Start(0)).await?;
-            match dav.put_open_file_try(&ticket.remote_path, body, attempt).await {
+            match dav.put_open_file_try(&put_path, body, attempt).await {
                 Ok(()) => break,
                 Err(CoreError::RateLimited { .. }) if attempt < crate::dav::RATE_LIMIT_RETRIES => attempt += 1,
                 Err(e) => {
+                    self.discard_upload(&dav, &ticket.local_id, &put_path, &ticket.remote_path).await;
                     self.fail_upload(&ticket.local_id, &e)?;
                     self.log(format!("upload {} failed: {e}", ticket.remote_path));
                     return Ok(UploadOutcome::Failed);
                 }
             }
         }
-        self.verify(&local, &ticket.remote_path).await
+        self.finish_upload(&local, &put_path, &ticket.remote_path).await
+    }
+
+    /// Move the uploaded bytes from `put_path` to their final name, then verify. The name picked
+    /// for the ticket can be taken by now (on PikPak, by the hidden placeholder an interrupted
+    /// upload leaves behind): then the next free name is used and recorded.
+    async fn finish_upload(&self, local: &LocalRow, put_path: &str, remote_path: &str) -> Result<UploadOutcome> {
+        if put_path == remote_path {
+            // Ticket from before uploads went through a temporary name.
+            return self.verify(local, remote_path).await;
+        }
+        let dav = self.dav()?;
+        match self.move_into_place(&dav, local, put_path, remote_path).await {
+            Ok(final_path) => self.verify(local, &final_path).await,
+            Err(e) => {
+                self.log(format!("upload {remote_path}: could not move into place: {e}"));
+                self.discard_upload(&dav, &local.local_id, put_path, remote_path).await;
+                self.fail_upload(&local.local_id, &e)?;
+                Ok(UploadOutcome::Failed)
+            }
+        }
+    }
+
+    async fn move_into_place(&self, dav: &DavClient, local: &LocalRow, put_path: &str, remote_path: &str) -> Result<String> {
+        const NAME_TRIES: u32 = 20;
+        let dir = naming::parent(remote_path);
+        let wanted = naming::file_name(remote_path).to_string();
+        let base = companion_name(&self.db(), local)?.unwrap_or_else(|| local.name.clone());
+        let mut last = None;
+        for n in 1..=NAME_TRIES {
+            let candidate = if n == 1 {
+                remote_path.to_string()
+            } else {
+                let name = naming::with_suffix(&base, n);
+                if name == wanted {
+                    continue;
+                }
+                let c = naming::join(&dir, &name);
+                let reserved = self.db().path_reserved(&c, &local.local_id)?;
+                if reserved || dav.stat(&c).await?.is_some() {
+                    continue;
+                }
+                c
+            };
+            match dav.move_to(put_path, &candidate).await {
+                Ok(()) => {
+                    let db = self.db();
+                    if candidate != remote_path {
+                        self.log(format!("upload {remote_path}: name taken on PikPak, stored as {candidate}"));
+                        db.set_local_state(&local.local_id, state::UPLOADING, Some(&candidate), None)?;
+                    }
+                    db.set_upload_path(&local.local_id, None)?;
+                    return Ok(candidate);
+                }
+                // A taken destination: PikPak says 500, other servers 412.
+                Err(e @ CoreError::Http { .. }) => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or(CoreError::Invalid { msg: format!("no free name for {remote_path}") }))
+    }
+
+    /// Best effort: remove an upload's temporary file. A unique name per try means this can only
+    /// ever hit this try's own bytes.
+    async fn discard_upload(&self, dav: &DavClient, local_id: &str, put_path: &str, remote_path: &str) {
+        if put_path != remote_path {
+            if let Err(e) = dav.delete(put_path).await {
+                self.log(format!("delete {put_path}: {e}"));
+            }
+        }
+        let _ = self.db().set_upload_path(local_id, None);
     }
 
     /// Record a failed upload. A rate limit does not count as one of the file's attempts.
@@ -613,11 +686,23 @@ impl Engine {
                 }
             };
             let Some(remote_path) = target else { continue };
-            self.db().set_local_state(&row.local_id, state::UPLOADING, Some(&remote_path), None)?;
+            // A try that never finished (app killed after the PUT) may have left its file.
+            let stale = self.db().upload_path(&row.local_id)?;
+            if let Some(stale) = stale {
+                if let Err(e) = dav.delete(&stale).await {
+                    self.log(format!("delete {stale}: {e}"));
+                }
+            }
+            let put_path = naming::upload_temp_path(&remote_path, &upload_token(&row.local_id));
+            {
+                let db = self.db();
+                db.set_local_state(&row.local_id, state::UPLOADING, Some(&remote_path), None)?;
+                db.set_upload_path(&row.local_id, Some(&put_path))?;
+            }
             out.push(UploadTicket {
                 local_id: row.local_id.clone(),
                 file_name: row.name.clone(),
-                request: self.put_request(&dav, &remote_path),
+                request: self.put_request(&dav, &put_path),
                 remote_path,
                 size: row.size,
                 kind: row.kind,
@@ -663,7 +748,13 @@ impl Engine {
         let Some(remote_path) = local.remote_path.clone() else {
             return Err(CoreError::Invalid { msg: "no upload in progress".into() });
         };
+        let put_path = self.db().upload_path(&local_id)?;
+        let put_path = put_path.unwrap_or_else(|| remote_path.clone());
         if !(200..300).contains(&http_status) {
+            // The bytes may have landed even though the platform saw a failure.
+            if let Ok(dav) = self.dav() {
+                self.discard_upload(&dav, &local_id, &put_path, &remote_path).await;
+            }
             let msg = format!("HTTP {http_status}");
             if matches!(http_status, 429 | 503) {
                 self.db().set_rate_limited(&local_id, &msg)?;
@@ -679,7 +770,7 @@ impl Engine {
             )?;
             local.size = uploaded_size;
         }
-        self.verify(&local, &remote_path).await
+        self.finish_upload(&local, &put_path, &remote_path).await
     }
 
     pub fn mark_upload_failed(&self, local_id: String, message: String) -> Result<()> {
@@ -1246,6 +1337,13 @@ fn slice_file(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// For a companion file: the main asset's PikPak file name with the companion's extension.
+/// Short token that differs on every upload try of the same asset.
+fn upload_token(local_id: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let digest = Sha1::digest(format!("{local_id}\n{nanos}").as_bytes());
+    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn companion_name(db: &Db, row: &LocalRow) -> Result<Option<String>> {
     let Some(main_id) = &row.companion_of else { return Ok(None) };
     let Some(main) = db.local(main_id)? else { return Ok(None) };
