@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import uniffi.pikpak_core.UploadOutcome
+import uniffi.pikpak_core.uploadConcurrency
 
 data class BackupProgress(
     val running: Boolean = false,
@@ -57,7 +58,7 @@ object BackupRunner {
                     prefs.edit().putLong("last_remote_scan", System.currentTimeMillis()).apply()
                 }
 
-                val concurrency = engine.settings().uploadConcurrency.toInt().coerceIn(1, 6)
+                val concurrency = uploadConcurrency().toInt()
                 val gate = Semaphore(concurrency)
                 while (true) {
                     if (!manual && !engine.shouldRunBackup(DeviceState.conditions(ctx), false)) break

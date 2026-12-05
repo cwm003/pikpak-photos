@@ -27,7 +27,6 @@ struct SettingsView: View {
                             value: bind(s, \.minBatteryPercent), in: 0...80, step: 10)
                         .disabled(s.chargingOnly)
                     Toggle("Back up videos", isOn: bind(s, \.backupVideos))
-                    Stepper("Parallel uploads: \(s.uploadConcurrency)", value: bind(s, \.uploadConcurrency), in: 1...6)
                 } header: { Text("Automatic backup") } footer: {
                     Text("Backup starts at this time or later. iOS decides the exact moment, usually while charging. Open the app for an immediate backup.")
                 }

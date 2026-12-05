@@ -82,6 +82,10 @@ CREATE TABLE IF NOT EXISTS scan_roots(path TEXT PRIMARY KEY, enabled INTEGER NOT
 
 /// Bump when date resolution can find dates it missed before.
 const DATE_RULES_REV: i64 = 3;
+/// rev 1: rate limits no longer count as attempts; give back the ones they used up.
+const UPLOAD_RETRY_REV: i64 = 1;
+/// Seconds a failed upload waits before it is tried again.
+pub const FAILED_COOLDOWN_SECS: i64 = 300;
 
 /// Failed date reads per item before it waits for the next PikPak scan.
 const MAX_DATE_TRIES: i64 = 3;
@@ -221,6 +225,15 @@ impl Db {
             db.conn.execute("UPDATE remote_items SET taken_at=NULL, date_source=NULL WHERE date_source='mtime'", [])?;
             db.set_setting("date_rules", &DATE_RULES_REV.to_string())?;
         }
+        let rev = db.get_setting("upload_retry")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        if rev < UPLOAD_RETRY_REV {
+            db.conn.execute(
+                "UPDATE local_assets SET attempts=0 WHERE state='failed' AND error LIKE '%HTTP 429%'",
+                [],
+            )?;
+            db.conn.execute("DELETE FROM settings WHERE key='upload_concurrency'", [])?;
+            db.set_setting("upload_retry", &UPLOAD_RETRY_REV.to_string())?;
+        }
         Ok(db)
     }
 
@@ -259,9 +272,6 @@ impl Db {
                 .unwrap_or(d.schedule_time_minutes),
             backup_new_media: b(get("backup_new_media")?, d.backup_new_media),
             backup_videos: b(get("backup_videos")?, d.backup_videos),
-            upload_concurrency: get("upload_concurrency")?
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(d.upload_concurrency),
             motion_autoplay: b(get("motion_autoplay")?, d.motion_autoplay),
         })
     }
@@ -276,7 +286,6 @@ impl Db {
         self.set_setting("schedule_time_minutes", &s.schedule_time_minutes.to_string())?;
         self.set_setting("backup_new_media", bs(s.backup_new_media))?;
         self.set_setting("backup_videos", bs(s.backup_videos))?;
-        self.set_setting("upload_concurrency", &s.upload_concurrency.to_string())?;
         self.set_setting("motion_autoplay", bs(s.motion_autoplay))?;
         Ok(())
     }
@@ -532,16 +541,17 @@ impl Db {
             .optional()?)
     }
 
-    /// Pending assets in enabled folders, oldest first.
+    /// Pending assets in enabled folders, oldest first. A failed one waits out
+    /// [`FAILED_COOLDOWN_SECS`] first, so a backup run does not retry it straight away.
     pub fn pending_uploads(&self, limit: u32, include_videos: bool) -> Result<Vec<LocalRow>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {LOCAL_COLS} FROM local_assets l
              JOIN backup_folders f ON f.local_folder_id=l.folder_id AND f.enabled=1
-             WHERE (l.state='pending' OR (l.state='failed' AND l.attempts<5))
+             WHERE (l.state='pending' OR (l.state='failed' AND l.attempts<5 AND l.updated_at<=?3))
                AND (?2=1 OR l.kind='photo' OR l.companion_of IS NOT NULL)
              ORDER BY l.state='failed', l.companion_of IS NOT NULL, l.taken_at ASC LIMIT ?1"
         ))?;
-        let rows = st.query_map(params![limit, include_videos as i64], local_from_row)?;
+        let rows = st.query_map(params![limit, include_videos as i64, now() - FAILED_COOLDOWN_SECS], local_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -551,6 +561,16 @@ impl Db {
             "UPDATE local_assets SET state=?2, remote_path=COALESCE(?3, remote_path), error=?4,
              attempts=attempts+?5, updated_at=?6 WHERE local_id=?1",
             params![local_id, state, remote_path, error, bump, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Failed because the server rate-limited us: not the file's fault, so it does not use up
+    /// one of its attempts.
+    pub fn set_rate_limited(&self, local_id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE local_assets SET state=?2, error=?3, updated_at=?4 WHERE local_id=?1",
+            params![local_id, FAILED, error, now()],
         )?;
         Ok(())
     }
@@ -1179,6 +1199,46 @@ mod tests {
         drop(db);
         let db = Db::open(path.to_str().unwrap()).unwrap();
         assert_eq!(remote_date(&db, "/a.jpg"), (Some(5), Some("mtime".into())));
+    }
+
+    #[test]
+    fn rate_limited_failures_get_their_attempts_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let path = path.to_str().unwrap();
+        {
+            let mut db = Db::open(path).unwrap();
+            let input = |id: &str| LocalAssetInput {
+                local_id: id.into(),
+                file_name: format!("{id}.jpg"),
+                size: 1,
+                kind: MediaKind::Photo,
+                taken_at: 1,
+                modified_at: 1,
+                companion_of: None,
+            };
+            db.upsert_local_assets("f", 1, &[input("A"), input("B")]).unwrap();
+            db.conn
+                .execute_batch(
+                    "UPDATE local_assets SET state='failed', attempts=5,
+                       error='server returned HTTP 429 for PUT /x/A.jpg' WHERE local_id='A';
+                     UPDATE local_assets SET state='failed', attempts=5, error='disk on fire' WHERE local_id='B';
+                     INSERT OR REPLACE INTO settings(key, value) VALUES('upload_concurrency', '6');
+                     DELETE FROM settings WHERE key='upload_retry';",
+                )
+                .unwrap();
+        }
+        let attempts = |db: &Db, id: &str| -> i64 {
+            db.conn.query_row("SELECT attempts FROM local_assets WHERE local_id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        let db = Db::open(path).unwrap();
+        assert_eq!((attempts(&db, "A"), attempts(&db, "B")), (0, 5));
+        assert_eq!(db.get_setting("upload_concurrency").unwrap(), None);
+
+        // Only once: a later open leaves counted attempts alone.
+        db.conn.execute("UPDATE local_assets SET attempts=5 WHERE local_id='A'", []).unwrap();
+        drop(db);
+        assert_eq!(attempts(&Db::open(path).unwrap(), "A"), 5);
     }
 
     #[test]

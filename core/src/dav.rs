@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -33,6 +33,33 @@ pub struct DavClient {
     http: reqwest::Client,
     base: url::Url,
     auth: String,
+    /// When the server last rate-limited us: no request that honours it goes out before this.
+    /// Shared by every clone, so parallel uploads back off together.
+    pause_until: Arc<Mutex<Option<Instant>>>,
+}
+
+/// Retries for a rate-limited request before giving up on it.
+pub const RATE_LIMIT_RETRIES: u32 = 4;
+const MAX_PAUSE: Duration = Duration::from_secs(300);
+
+/// How long to wait after the `attempt`-th rate limit (0-based): the server's `Retry-After`
+/// when it sent one, else 5 s, 15 s, 45 s, 135 s. Never more than five minutes.
+pub fn rate_limit_delay(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
+    let d = match retry_after_secs {
+        Some(s) => Duration::from_secs(s),
+        None => Duration::from_secs(5 * 3u64.pow(attempt.min(6))),
+    };
+    d.min(MAX_PAUSE)
+}
+
+/// `Retry-After` as seconds from now; it may be a number or an HTTP date.
+fn retry_after(resp: &reqwest::Response) -> Option<u64> {
+    let v = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(secs);
+    }
+    let at = httpdate::parse_http_date(v).ok()?;
+    Some(at.duration_since(std::time::SystemTime::now()).map(|d| d.as_secs()).unwrap_or(0))
 }
 
 fn tls_config() -> rustls::ClientConfig {
@@ -65,7 +92,7 @@ impl DavClient {
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
         );
-        Ok(DavClient { http, base, auth })
+        Ok(DavClient { http, base, auth, pause_until: Arc::new(Mutex::new(None)) })
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -86,28 +113,70 @@ impl DavClient {
         self.http.request(method, self.url(path)).header("Authorization", &self.auth)
     }
 
-    fn check(status: StatusCode, method: &str, path: &str) -> Result<()> {
+    fn check(resp: &reqwest::Response, method: &str, path: &str) -> Result<()> {
+        let status = resp.status();
         if status.is_success() {
             return Ok(());
         }
         Err(match status.as_u16() {
             401 | 403 => CoreError::Auth,
             404 => CoreError::NotFound { path: path.into() },
+            s @ (429 | 503) => CoreError::RateLimited {
+                status: s,
+                method: method.into(),
+                path: path.into(),
+                retry_after_secs: retry_after(resp),
+            },
             s => CoreError::Http { status: s, method: method.into(), path: path.into() },
         })
     }
 
+    /// Hold every request that honours the server's rate limit until `wait` from now.
+    pub fn pause(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        let mut p = self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+        if p.is_none_or(|cur| cur < until) {
+            *p = Some(until);
+        }
+    }
+
+    /// Wait out a pause set by [`pause`](Self::pause).
+    pub async fn wait_turn(&self) {
+        loop {
+            let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+            match until {
+                Some(t) if t > Instant::now() => tokio::time::sleep_until(t.into()).await,
+                _ => return,
+            }
+        }
+    }
+
+    /// Send a request with a replayable body, waiting and retrying while rate-limited.
+    async fn send_patiently(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let mut attempt = 0;
+        loop {
+            self.wait_turn().await;
+            let resp = rb.try_clone().expect("replayable request").send().await?;
+            let s = resp.status().as_u16();
+            if (s == 429 || s == 503) && attempt < RATE_LIMIT_RETRIES {
+                self.pause(rate_limit_delay(attempt, retry_after(&resp)));
+                attempt += 1;
+                continue;
+            }
+            return Ok(resp);
+        }
+    }
+
     pub async fn propfind(&self, path: &str, depth: u8) -> Result<Vec<DavEntry>> {
         const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/><d:getcontenttype/></d:prop></d:propfind>"#;
-        let resp = self
+        let rb = self
             .req(Method::from_bytes(b"PROPFIND").unwrap(), path)
             .header("Depth", depth.to_string())
             .header("Content-Type", "application/xml; charset=utf-8")
             .timeout(Duration::from_secs(120))
-            .body(BODY)
-            .send()
-            .await?;
-        Self::check(resp.status(), "PROPFIND", path)?;
+            .body(BODY);
+        let resp = self.send_patiently(rb).await?;
+        Self::check(&resp, "PROPFIND", path)?;
         let body = resp.bytes().await?;
         parse_multistatus(&body, self.base.path())
     }
@@ -131,16 +200,13 @@ impl DavClient {
     }
 
     pub async fn mkcol(&self, path: &str) -> Result<()> {
-        let resp = self
-            .req(Method::from_bytes(b"MKCOL").unwrap(), path)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await?;
+        let rb = self.req(Method::from_bytes(b"MKCOL").unwrap(), path).timeout(Duration::from_secs(60));
+        let resp = self.send_patiently(rb).await?;
         // 405: already exists.
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Ok(());
         }
-        Self::check(resp.status(), "MKCOL", path)
+        Self::check(&resp, "MKCOL", path)
     }
 
     /// Create every missing directory along `path`.
@@ -168,7 +234,14 @@ impl DavClient {
         self.put_open_file(path, tokio::fs::File::open(file).await?).await
     }
 
+    /// One try. A stream cannot be replayed, so on [`CoreError::RateLimited`] the caller
+    /// retries with a fresh handle; this sets the shared pause first.
     pub async fn put_open_file(&self, path: &str, f: tokio::fs::File) -> Result<()> {
+        self.put_open_file_try(path, f, 0).await
+    }
+
+    pub async fn put_open_file_try(&self, path: &str, f: tokio::fs::File, attempt: u32) -> Result<()> {
+        self.wait_turn().await;
         let len = f.metadata().await?.len();
         let stream = tokio_util::io::ReaderStream::with_capacity(f, 256 * 1024);
         let resp = self
@@ -178,7 +251,11 @@ impl DavClient {
             .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await?;
-        Self::check(resp.status(), "PUT", path)
+        let r = Self::check(&resp, "PUT", path);
+        if let Err(CoreError::RateLimited { retry_after_secs, .. }) = &r {
+            self.pause(rate_limit_delay(attempt, *retry_after_secs));
+        }
+        r
     }
 
     pub async fn put_bytes(&self, path: &str, data: Vec<u8>) -> Result<()> {
@@ -188,7 +265,7 @@ impl DavClient {
             .body(data)
             .send()
             .await?;
-        Self::check(resp.status(), "PUT", path)
+        Self::check(&resp, "PUT", path)
     }
 
     /// Up to `len` bytes from `offset`. Works even if the server ignores Range:
@@ -207,7 +284,7 @@ impl DavClient {
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(vec![]);
         }
-        Self::check(status, "GET", path)?;
+        Self::check(&resp, "GET", path)?;
         let mut skip = if status == StatusCode::PARTIAL_CONTENT { 0 } else { offset };
         let mut out = Vec::with_capacity(len.min(1 << 20) as usize);
         let mut stream = resp.bytes_stream();
@@ -229,13 +306,13 @@ impl DavClient {
 
     pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let resp = self.req(Method::GET, path).timeout(Duration::from_secs(120)).send().await?;
-        Self::check(resp.status(), "GET", path)?;
+        Self::check(&resp, "GET", path)?;
         Ok(resp.bytes().await?.to_vec())
     }
 
     pub async fn download(&self, path: &str, dest: &Path) -> Result<u64> {
         let resp = self.req(Method::GET, path).send().await?;
-        Self::check(resp.status(), "GET", path)?;
+        Self::check(&resp, "GET", path)?;
         let tmp = dest.with_extension("part");
         let mut f = tokio::fs::File::create(&tmp).await?;
         let mut stream = resp.bytes_stream();
@@ -260,7 +337,7 @@ impl DavClient {
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Self::check(resp.status(), "DELETE", path)
+        Self::check(&resp, "DELETE", path)
     }
 }
 

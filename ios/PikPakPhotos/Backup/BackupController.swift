@@ -109,7 +109,7 @@ final class BackupController: ObservableObject {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "last_remote_scan")
             }
 
-            let concurrency = Int(try engine.settings().uploadConcurrency)
+            let concurrency = Int(uploadConcurrency())
             while !Task.isCancelled {
                 if !manual, (try? engine.shouldRunBackup(conditions: conditions(), manual: false)) != true { break }
                 let tickets = try await engine.nextUploadBatch(limit: UInt32(concurrency * 3))

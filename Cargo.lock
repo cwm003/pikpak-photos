@@ -1219,6 +1219,7 @@ dependencies = [
  "dav-server",
  "futures-util",
  "hex",
+ "http-body-util",
  "httpdate",
  "hyper",
  "hyper-util",

@@ -202,7 +202,15 @@ impl Engine {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
             }
-            if let Some(e) = dav.stat(remote_path).await? {
+            let found = match dav.stat(remote_path).await {
+                Ok(found) => found,
+                Err(e @ CoreError::RateLimited { .. }) => {
+                    self.fail_upload(&local.local_id, &e)?;
+                    return Ok(UploadOutcome::Failed);
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(e) = found {
                 if !e.is_dir && e.size == local.size {
                     let db = self.db();
                     db.record_backup(local, remote_path, e.modified_at)?;
@@ -243,12 +251,31 @@ impl Engine {
         } else {
             local
         };
-        if let Err(e) = dav.put_open_file(&ticket.remote_path, f).await {
-            self.db().set_local_state(&ticket.local_id, state::FAILED, None, Some(&e.to_string()))?;
-            self.log(format!("upload {} failed: {e}", ticket.remote_path));
-            return Ok(UploadOutcome::Failed);
+        let mut attempt = 0;
+        loop {
+            use tokio::io::AsyncSeekExt;
+            // A sent body is used up: each try reads the file again from the start.
+            let mut body = f.try_clone().await?;
+            body.seek(std::io::SeekFrom::Start(0)).await?;
+            match dav.put_open_file_try(&ticket.remote_path, body, attempt).await {
+                Ok(()) => break,
+                Err(CoreError::RateLimited { .. }) if attempt < crate::dav::RATE_LIMIT_RETRIES => attempt += 1,
+                Err(e) => {
+                    self.fail_upload(&ticket.local_id, &e)?;
+                    self.log(format!("upload {} failed: {e}", ticket.remote_path));
+                    return Ok(UploadOutcome::Failed);
+                }
+            }
         }
         self.verify(&local, &ticket.remote_path).await
+    }
+
+    /// Record a failed upload. A rate limit does not count as one of the file's attempts.
+    fn fail_upload(&self, local_id: &str, e: &CoreError) -> Result<()> {
+        match e {
+            CoreError::RateLimited { .. } => self.db().set_rate_limited(local_id, &e.to_string()),
+            _ => self.db().set_local_state(local_id, state::FAILED, None, Some(&e.to_string())),
+        }
     }
 
     /// Offset of a Motion Photo's embedded video, from a photo's `head`: -1 when checked and
@@ -446,7 +473,6 @@ impl Engine {
     pub fn update_settings(&self, settings: Settings) -> Result<()> {
         let mut s = settings;
         s.root_name = naming::validate_segment(&s.root_name, "Backup folder name")?;
-        s.upload_concurrency = s.upload_concurrency.clamp(1, 6);
         if s.schedule_time_minutes >= 24 * 60 {
             return Err(CoreError::Invalid { msg: "Backup time must be within the day".into() });
         }
@@ -553,7 +579,8 @@ impl Engine {
             let dir = naming::join(&root, &folder.remote_name);
             if let Err(e) = self.ensure_dir(&dav, &dir).await {
                 self.log(format!("mkdir {dir}: {e}"));
-                return Err(e);
+                // Rows already reserved still go up; the rest wait for the next batch.
+                return if out.is_empty() { Err(e) } else { Ok(out) };
             }
             // A Live Photo's video takes the photo's PikPak name (IMG_1 (2).HEIC + IMG_1 (2).MOV).
             let base_name = companion_name(&self.db(), &row)?.unwrap_or_else(|| row.name.clone());
@@ -565,7 +592,15 @@ impl Engine {
                 if self.db().path_reserved(&candidate, &row.local_id)? {
                     continue;
                 }
-                match dav.stat(&candidate).await? {
+                let found = match dav.stat(&candidate).await {
+                    Ok(found) => found,
+                    Err(e) if !out.is_empty() => {
+                        self.log(format!("stat {candidate}: {e}"));
+                        return Ok(out);
+                    }
+                    Err(e) => return Err(e),
+                };
+                match found {
                     None => break Some(candidate),
                     Some(e) if !e.is_dir && e.size == row.size => {
                         // Already there (reinstall, or an earlier run lost its state).
@@ -629,7 +664,12 @@ impl Engine {
             return Err(CoreError::Invalid { msg: "no upload in progress".into() });
         };
         if !(200..300).contains(&http_status) {
-            self.db().set_local_state(&local_id, state::FAILED, None, Some(&format!("HTTP {http_status}")))?;
+            let msg = format!("HTTP {http_status}");
+            if matches!(http_status, 429 | 503) {
+                self.db().set_rate_limited(&local_id, &msg)?;
+            } else {
+                self.db().set_local_state(&local_id, state::FAILED, None, Some(&msg))?;
+            }
             return Ok(UploadOutcome::Failed);
         }
         if uploaded_size > 0 && uploaded_size != local.size {

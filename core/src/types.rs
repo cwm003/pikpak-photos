@@ -78,7 +78,6 @@ pub struct Settings {
     /// Android: also back up shortly after new photos/videos appear.
     pub backup_new_media: bool,
     pub backup_videos: bool,
-    pub upload_concurrency: u8,
     /// Play a Live/Motion Photo's video once when it opens.
     pub motion_autoplay: bool,
 }
@@ -94,7 +93,6 @@ impl Default for Settings {
             schedule_time_minutes: 2 * 60,
             backup_new_media: false,
             backup_videos: true,
-            upload_concurrency: 2,
             motion_autoplay: true,
         }
     }

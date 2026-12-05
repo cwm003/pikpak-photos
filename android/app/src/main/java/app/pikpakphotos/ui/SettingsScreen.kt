@@ -77,10 +77,6 @@ fun SettingsScreen(vm: AppViewModel, ui: UiState) {
         Slider(batt, { batt = it }, valueRange = 0f..80f, steps = 7, enabled = battEnabled,
             onValueChangeFinished = { save { it.copy(minBatteryPercent = batt.toInt().toUByte()) } })
         Toggle("Back up videos", s.backupVideos) { v -> save { it.copy(backupVideos = v) } }
-        Text("Parallel uploads: ${s.uploadConcurrency}", style = MaterialTheme.typography.labelLarge)
-        var conc by remember(s.uploadConcurrency) { mutableStateOf(s.uploadConcurrency.toFloat()) }
-        Slider(conc, { conc = it }, valueRange = 1f..6f, steps = 4,
-            onValueChangeFinished = { save { it.copy(uploadConcurrency = conc.toInt().toUByte()) } })
         HorizontalDivider()
 
         OutlinedButton(onClick = vm::signOut, modifier = Modifier.fillMaxWidth()) { Text("Sign out of PikPak") }

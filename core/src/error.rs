@@ -10,6 +10,9 @@ pub enum CoreError {
     Network { msg: String },
     #[error("server returned HTTP {status} for {method} {path}")]
     Http { status: u16, method: String, path: String },
+    /// 429 or 503: the server wants us to slow down. Not the file's fault.
+    #[error("server is rate limiting (HTTP {status}) for {method} {path}")]
+    RateLimited { status: u16, method: String, path: String, retry_after_secs: Option<u64> },
     #[error("database error: {msg}")]
     Db { msg: String },
     #[error("io error: {msg}")]

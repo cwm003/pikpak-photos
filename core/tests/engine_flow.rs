@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
@@ -29,6 +30,12 @@ impl PlatformBridge for FakePlatform {
 }
 
 async fn start_server(dir: &Path) -> String {
+    start_server_limited(dir, Arc::new(AtomicU32::new(0))).await
+}
+
+/// Like [`start_server`], but the next `put_429s` PUTs get `429 Too Many Requests` with
+/// `Retry-After: 0` (the body is read first, as a real server would).
+async fn start_server_limited(dir: &Path, put_429s: Arc<AtomicU32>) -> String {
     let dav = DavHandler::builder()
         .filesystem(LocalFs::new(dir, false, false, false))
         .locksystem(FakeLs::new())
@@ -39,13 +46,29 @@ async fn start_server(dir: &Path) -> String {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let dav = dav.clone();
+            let put_429s = put_429s.clone();
             tokio::spawn(async move {
                 let _ = http1::Builder::new()
                     .serve_connection(
                         TokioIo::new(stream),
-                        service_fn(move |req| {
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                             let dav = dav.clone();
-                            async move { Ok::<_, Infallible>(dav.handle(req).await) }
+                            let put_429s = put_429s.clone();
+                            async move {
+                                let limited = req.method() == hyper::Method::PUT
+                                    && put_429s.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                                if limited {
+                                    use http_body_util::BodyExt;
+                                    let _ = req.into_body().collect().await;
+                                    let resp = hyper::Response::builder()
+                                        .status(429)
+                                        .header("Retry-After", "0")
+                                        .body(dav_server::body::Body::empty())
+                                        .unwrap();
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                Ok::<_, Infallible>(dav.handle(req).await)
+                            }
                         }),
                     )
                     .await;
@@ -455,7 +478,9 @@ async fn live_photo_pairs() {
     let st = engine.status().unwrap();
     assert_eq!((st.pending, st.failed), (1, 1), "one Live Photo waiting, not two files: {st:?}");
 
-    // Retry the video.
+    // A failed file waits out a cooldown before it is picked again.
+    assert!(engine.next_upload_batch(10).await.unwrap().is_empty());
+    age_failures(app_dir.path());
     let t = engine.next_upload_batch(10).await.unwrap();
     assert_eq!(t.len(), 1);
     assert_eq!(t[0].remote_path, "/PikPak Photos/Cam/IMG_5 (2).MOV");
@@ -892,4 +917,79 @@ async fn short_download_leaves_no_cache_file() {
     assert!(engine.remote_original("/PikPak Photos/Cam/cut.jpg".into()).await.is_err());
     let left: Vec<_> = std::fs::read_dir(cache_dir.path().join("view")).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// Pretend the cooldown on failed uploads has passed.
+fn age_failures(app: &Path) {
+    let c = rusqlite::Connection::open(app.join("index.sqlite")).unwrap();
+    c.execute("UPDATE local_assets SET updated_at=updated_at-3600 WHERE state='failed'", []).unwrap();
+}
+
+fn attempts(app: &Path, id: &str) -> (String, i64) {
+    let c = rusqlite::Connection::open(app.join("index.sqlite")).unwrap();
+    c.query_row("SELECT state, attempts FROM local_assets WHERE local_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+}
+
+async fn one_photo_backup(srv: &Path, app: &Path, put_429s: Arc<AtomicU32>) -> (Arc<Engine>, UploadTicket) {
+    let url = start_server_limited(srv, put_429s).await;
+    let engine = Engine::new(
+        app.to_string_lossy().into(),
+        "phone".into(),
+        0,
+        Arc::new(FakePlatform { logs: Mutex::new(vec![]) }),
+    )
+    .unwrap();
+    engine
+        .configure_account(AccountConfig { server_url: url, username: "u".into(), password: "p".into() })
+        .unwrap();
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "lib".into(), local_name: "Camera".into(), remote_name: "Camera".into(), enabled: true })
+        .unwrap();
+    let gen = engine.begin_local_sync().unwrap();
+    engine.add_local_assets("lib".into(), gen, vec![asset("P", "IMG_1.JPG", 9, 1_700_000_000)]).unwrap();
+    engine.finish_local_sync("lib".into(), gen).unwrap();
+    let mut t = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1);
+    (engine, t.remove(0))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limited_upload_waits_and_retries() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let put_429s = Arc::new(AtomicU32::new(2));
+    let (engine, ticket) = one_photo_backup(server_dir.path(), app_dir.path(), put_429s.clone()).await;
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+
+    let out = engine.execute_upload(ticket, file.to_string_lossy().into()).await.unwrap();
+    assert_eq!(out, UploadOutcome::Verified);
+    assert_eq!(put_429s.load(Ordering::SeqCst), 0, "both 429s were met and retried past");
+    assert_eq!(std::fs::read(server_dir.path().join("PikPak Photos/Camera/IMG_1.JPG")).unwrap(), b"123456789");
+    assert_eq!(attempts(app_dir.path(), "P"), ("verified".into(), 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limited_upload_is_not_an_attempt_and_cools_down() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let put_429s = Arc::new(AtomicU32::new(u32::MAX));
+    let (engine, ticket) = one_photo_backup(server_dir.path(), app_dir.path(), put_429s.clone()).await;
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+
+    let out = engine.execute_upload(ticket, file.to_string_lossy().into()).await.unwrap();
+    assert_eq!(out, UploadOutcome::Failed);
+    assert_eq!(attempts(app_dir.path(), "P"), ("failed".into(), 0), "a rate limit does not use up an attempt");
+    // Not picked again straight away, so a backup run ends instead of hammering the server.
+    assert!(engine.next_upload_batch(10).await.unwrap().is_empty());
+
+    // Later, with the limit lifted, it goes up.
+    age_failures(app_dir.path());
+    put_429s.store(0, Ordering::SeqCst);
+    let t = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(engine.execute_upload(t[0].clone(), file.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+}
+
+#[test]
+fn upload_concurrency_is_four() {
+    assert_eq!(pikpak_core::upload_concurrency(), 4);
 }

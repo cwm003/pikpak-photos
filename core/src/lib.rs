@@ -20,3 +20,9 @@ pub mod types;
 pub use engine::{Engine, PlatformBridge};
 pub use error::CoreError;
 pub use types::*;
+
+/// Uploads a backup runs at once. Fixed: more than this gets rate-limited by PikPak.
+#[uniffi::export]
+pub fn upload_concurrency() -> u32 {
+    4
+}
