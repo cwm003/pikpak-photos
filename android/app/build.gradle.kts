@@ -18,10 +18,24 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
+    // Release key comes from ~/.gradle/gradle.properties (never the repo).
+    // Without it, release builds fall back to the debug key.
+    val releaseStore = providers.gradleProperty("PIKPAK_RELEASE_STORE_FILE").orNull
+    signingConfigs {
+        if (releaseStore != null) {
+            create("release") {
+                storeFile = file(releaseStore)
+                storePassword = providers.gradleProperty("PIKPAK_RELEASE_STORE_PASSWORD").get()
+                keyAlias = providers.gradleProperty("PIKPAK_RELEASE_KEY_ALIAS").get()
+                keyPassword = providers.gradleProperty("PIKPAK_RELEASE_KEY_PASSWORD").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {
