@@ -84,7 +84,7 @@ core/tests/      end-to-end test against a real WebDAV server + optional live Pi
 android/         Kotlin + Jetpack Compose app
 ios/             Swift + SwiftUI app (XcodeGen project spec)
 scripts/         build-android.sh, build-ios.sh
-docs/superpowers/specs/  design
+docs/brand/      app icon sources and exports
 ```
 
 ### How the parts fit
