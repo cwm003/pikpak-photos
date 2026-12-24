@@ -1071,6 +1071,59 @@ async fn failed_upload_leaves_no_temp_file() {
     let _ = dev_dir;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_failed_picks_up_files_that_ran_out_of_attempts() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (engine, _) = one_photo_backup(server_dir.path(), app_dir.path(), Arc::new(AtomicU32::new(0))).await;
+    for _ in 0..5 {
+        engine.mark_upload_failed("P".into(), "cannot open file".into()).unwrap();
+    }
+    age_failures(app_dir.path());
+    assert!(engine.next_upload_batch(10).await.unwrap().is_empty(), "automatic runs give up after 5 attempts");
+
+    assert_eq!(engine.retry_failed().unwrap(), 1);
+    let st = engine.status().unwrap();
+    assert_eq!(st.failed, 1, "still failed until the retry works");
+    assert_eq!(st.failures, vec![UploadFailure { file_name: "IMG_1.JPG".into(), error: "cannot open file".into() }]);
+    assert_eq!(engine.next_upload_batch(10).await.unwrap().len(), 1);
+
+    // Failing again inside the same run must not be picked up again straight away.
+    engine.mark_upload_failed("P".into(), "cannot open file".into()).unwrap();
+    assert!(engine.next_upload_batch(10).await.unwrap().is_empty());
+
+    // Pressed again within the cooldown: retried, and this time it works.
+    engine.retry_failed().unwrap();
+    let t = engine.next_upload_batch(10).await.unwrap();
+    assert_eq!(t.len(), 1);
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+    assert_eq!(engine.execute_upload(t[0].clone(), file.to_string_lossy().into()).await.unwrap(), UploadOutcome::Verified);
+    let st = engine.status().unwrap();
+    assert_eq!((st.failed, st.failures.len()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_that_backup_will_not_retry_are_not_reported() {
+    let (server_dir, app_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (engine, _) = one_photo_backup(server_dir.path(), app_dir.path(), Arc::new(AtomicU32::new(0))).await;
+    let gen = engine.begin_local_sync().unwrap();
+    let video = LocalAssetInput { kind: MediaKind::Video, ..asset("V", "VID_1.MP4", 9, 1_700_000_000) };
+    engine.add_local_assets("lib".into(), gen, vec![video]).unwrap();
+    engine.mark_upload_failed("P".into(), "x".into()).unwrap();
+    engine.mark_upload_failed("V".into(), "x".into()).unwrap();
+    assert_eq!(engine.status().unwrap().failed, 2);
+
+    let mut s = engine.settings().unwrap();
+    s.backup_videos = false;
+    engine.update_settings(s).unwrap();
+    assert_eq!(engine.status().unwrap().failed, 1, "video backup is off");
+
+    engine
+        .set_backup_folder(BackupFolder { local_folder_id: "lib".into(), local_name: "Camera".into(), remote_name: "Camera".into(), enabled: false })
+        .unwrap();
+    let st = engine.status().unwrap();
+    assert_eq!((st.failed, st.failures.len()), (0, 0), "folder backup is off");
+}
+
 #[test]
 fn upload_concurrency_is_four() {
     assert_eq!(pikpak_core::upload_concurrency(), 4);

@@ -777,6 +777,12 @@ impl Engine {
         self.db().set_local_state(&local_id, state::FAILED, None, Some(&message))
     }
 
+    /// Call once at the start of a backup the user asked for, so failed files are tried again now
+    /// even if they are cooling down or out of attempts. Not for automatic runs.
+    pub fn retry_failed(&self) -> Result<u64> {
+        self.db().retry_failed()
+    }
+
     /// Call at app start when the platform knows no transfer is still running.
     pub fn reset_stale_uploads(&self) -> Result<u64> {
         self.db().reset_stale_uploads()

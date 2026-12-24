@@ -58,6 +58,8 @@ object BackupRunner {
                     prefs.edit().putLong("last_remote_scan", System.currentTimeMillis()).apply()
                 }
 
+                // Once per run, not per batch: a file that fails again must not loop.
+                if (manual) engine.retryFailed()
                 val concurrency = uploadConcurrency().toInt()
                 val gate = Semaphore(concurrency)
                 while (true) {

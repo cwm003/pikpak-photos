@@ -39,6 +39,9 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             BackupScheduler.scheduleNextDaily(applicationContext)
             return Result.success()
         }
+        // A manual run waiting in backoff would swallow the next "Back up now" press (KEEP) and
+        // reset the failed files' attempts on every retry. The screen shows the failure instead.
+        if (manual) return Result.success()
         return if (unfinished && !p.skipped) Result.retry() else Result.success()
     }
 

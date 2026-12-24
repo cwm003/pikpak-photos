@@ -181,7 +181,7 @@ It only touches `PIKPAK_DAV_TEST_DIR` (default `/test/pikpak-photos-it`).
 
 - Live Photo pairing is remembered only on the phone that uploaded it. After a reinstall, or on another phone, the `.MOV` shows as a separate short video, and deleting the photo there doesn't delete its video. Restoring a Live Photo back to the iPhone isn't implemented yet.
 - iOS background timing is decided by the OS. Open the app for an immediate run.
-- Large-video uploads aren't resumable (WebDAV PUT). A failed upload is retried from the start, up to 5 times.
+- Large-video uploads aren't resumable (WebDAV PUT). A failed upload is retried from the start, up to 5 times; **Back up now** tries failed files again regardless.
 - The first timeline pass over a big Takeout reads file heads for dates and downloads photos once to build thumbnails. Later installs reuse the shared index.
 
 ## Contributing

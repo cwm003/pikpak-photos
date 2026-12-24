@@ -109,6 +109,8 @@ final class BackupController: ObservableObject {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "last_remote_scan")
             }
 
+            // Once per run, not per batch: a file that fails again must not loop.
+            if manual { _ = try engine.retryFailed() }
             let concurrency = Int(uploadConcurrency())
             while !Task.isCancelled {
                 if !manual, (try? engine.shouldRunBackup(conditions: conditions(), manual: false)) != true { break }

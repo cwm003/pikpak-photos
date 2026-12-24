@@ -81,7 +81,12 @@ fun BackupScreen(vm: AppViewModel, ui: UiState) {
                     Text("Backup", style = MaterialTheme.typography.titleMedium)
                     if (s != null) {
                         Text("${s.backedUp} backed up · ${s.pending} waiting (${Formatter.formatShortFileSize(ctx, s.pendingBytes.toLong())})")
-                        if (s.failed > 0u) Text("${s.failed} failed — will retry", color = MaterialTheme.colorScheme.error)
+                        if (s.failed > 0u) {
+                            Text("${s.failed} failed. Tap Back up now to try again.", color = MaterialTheme.colorScheme.error)
+                            s.failures.forEach { f ->
+                                Text("${f.fileName}: ${f.error}", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                     if (progress.running) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())

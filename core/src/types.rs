@@ -167,6 +167,14 @@ pub struct BackupStatus {
     pub failed: u64,
     pub freeable_bytes: u64,
     pub freeable_count: u64,
+    /// The most recent of the `failed` items, with the reason each one failed.
+    pub failures: Vec<UploadFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UploadFailure {
+    pub file_name: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

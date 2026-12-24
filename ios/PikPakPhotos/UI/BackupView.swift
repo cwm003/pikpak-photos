@@ -15,7 +15,12 @@ struct BackupView: View {
             Section("Backup") {
                 if let s = model.status {
                     Text("\(s.backedUp) backed up · \(s.pending) waiting (\(bytes(s.pendingBytes)))")
-                    if s.failed > 0 { Text("\(s.failed) failed — will retry").foregroundStyle(.red) }
+                    if s.failed > 0 {
+                        Text("\(s.failed) failed. Tap Back up now to try again.").foregroundStyle(.red)
+                        ForEach(Array(s.failures.enumerated()), id: \.offset) { _, f in
+                            Text("\(f.fileName): \(f.error)").font(.footnote)
+                        }
+                    }
                 }
                 let p = backup.progress
                 if p.running {

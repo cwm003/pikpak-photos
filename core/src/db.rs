@@ -599,6 +599,12 @@ impl Db {
         Ok(self.conn.execute("UPDATE local_assets SET state='pending' WHERE state='uploading'", [])? as u64)
     }
 
+    /// Give every failed upload a fresh set of attempts and end its cooldown. It stays failed,
+    /// with its error, until the retry replaces it.
+    pub fn retry_failed(&self) -> Result<u64> {
+        Ok(self.conn.execute("UPDATE local_assets SET attempts=0, updated_at=0 WHERE state='failed'", [])? as u64)
+    }
+
     pub fn status(&self) -> Result<BackupStatus> {
         let one = |sql: &str| -> Result<(u64, u64)> {
             Ok(self.conn.query_row(sql, [], |r| {
@@ -615,8 +621,21 @@ impl Db {
             one("SELECT COUNT(DISTINCT COALESCE(companion_of, local_id)), 0 FROM local_assets WHERE state='uploading'")?;
         let (backed_up, _) =
             one("SELECT COUNT(*), 0 FROM local_assets WHERE state IN ('verified','matched') AND companion_of IS NULL")?;
-        let (failed, _) =
-            one("SELECT COUNT(DISTINCT COALESCE(companion_of, local_id)), 0 FROM local_assets WHERE state='failed'")?;
+        // Same rule as `pending_uploads`: a failure in a folder (or of a kind) that is no longer
+        // backed up is never retried, so it must not be reported as one.
+        let videos = self.load_settings()?.backup_videos as i64;
+        let failed_from = "FROM local_assets l JOIN backup_folders f ON f.local_folder_id=l.folder_id AND f.enabled=1
+             WHERE l.state='failed' AND (?1=1 OR l.kind='photo' OR l.companion_of IS NOT NULL)";
+        let failed = self.conn.query_row(
+            &format!("SELECT COUNT(DISTINCT COALESCE(l.companion_of, l.local_id)) {failed_from}"),
+            [videos],
+            |r| r.get::<_, i64>(0),
+        )? as u64;
+        let failures = self
+            .conn
+            .prepare(&format!("SELECT l.name, COALESCE(l.error, '') {failed_from} ORDER BY l.updated_at DESC, l.name LIMIT 3"))?
+            .query_map([videos], |r| Ok(UploadFailure { file_name: r.get(0)?, error: r.get(1)? }))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(BackupStatus {
             total_local: total,
             pending,
@@ -630,6 +649,7 @@ impl Db {
                 |r| r.get::<_, i64>(0),
             )? as u64,
             freeable_count: backed_up,
+            failures,
         })
     }
 
