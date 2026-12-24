@@ -932,7 +932,10 @@ fn attempts(app: &Path, id: &str) -> (String, i64) {
 }
 
 async fn one_photo_backup(srv: &Path, app: &Path, put_429s: Arc<AtomicU32>) -> (Arc<Engine>, UploadTicket) {
-    let url = start_server_limited(srv, put_429s).await;
+    one_photo_backup_at(start_server_limited(srv, put_429s).await, app).await
+}
+
+async fn one_photo_backup_at(url: String, app: &Path) -> (Arc<Engine>, UploadTicket) {
     let engine = Engine::new(
         app.to_string_lossy().into(),
         "phone".into(),
@@ -998,6 +1001,75 @@ fn names_in(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
     v.sort();
     v
+}
+
+/// A server that cuts the connection partway through the next `drops` PUTs, as when the phone
+/// moves from mobile data to Wi-Fi. Returns its URL and the path of every PUT it saw.
+async fn start_server_dropping(dir: &Path, drops: Arc<AtomicU32>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let dav = DavHandler::builder()
+        .filesystem(LocalFs::new(dir, false, false, false))
+        .locksystem(FakeLs::new())
+        .build_handler();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let puts = Arc::new(Mutex::new(vec![]));
+    let seen = puts.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (dav, drops, seen) = (dav.clone(), drops.clone(), seen.clone());
+            tokio::spawn(async move {
+                let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let (dav, drops, seen) = (dav.clone(), drops.clone(), seen.clone());
+                    async move {
+                        if req.method() == hyper::Method::PUT {
+                            seen.lock().unwrap().push(req.uri().path().to_string());
+                            if drops.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                                // A service error makes hyper close the connection with no response.
+                                return Err(std::io::Error::other("connection cut"));
+                            }
+                        }
+                        Ok(dav.handle(req).await)
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+            });
+        }
+    });
+    (format!("http://{addr}/"), puts)
+}
+
+/// PikPak holds the name of an interrupted PUT, so the retry must use a new temporary name.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_connection_is_retried_under_a_new_temp_name() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (url, puts) = start_server_dropping(server_dir.path(), Arc::new(AtomicU32::new(1))).await;
+    let (engine, ticket) = one_photo_backup_at(url, app_dir.path()).await;
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+
+    let out = engine.execute_upload(ticket, file.to_string_lossy().into()).await.unwrap();
+    assert_eq!(out, UploadOutcome::Verified);
+    let puts = puts.lock().unwrap().clone();
+    assert_eq!(puts.len(), 2, "{puts:?}");
+    assert_ne!(puts[0], puts[1], "the interrupted name must not be used again");
+    let cam = server_dir.path().join("PikPak Photos/Camera");
+    assert_eq!(names_in(&cam), vec!["IMG_1.JPG"], "no temp file left behind");
+    assert_eq!(std::fs::read(cam.join("IMG_1.JPG")).unwrap(), b"123456789");
+    assert_eq!(attempts(app_dir.path(), "P"), ("verified".into(), 0));
+}
+
+/// Takes as long as the retry waits add up to (30 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn connection_that_keeps_dropping_fails_as_one_attempt() {
+    let (server_dir, app_dir, dev_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (url, puts) = start_server_dropping(server_dir.path(), Arc::new(AtomicU32::new(u32::MAX))).await;
+    let (engine, ticket) = one_photo_backup_at(url, app_dir.path()).await;
+    let file = write(dev_dir.path(), "IMG_1.JPG", b"123456789");
+
+    let out = engine.execute_upload(ticket, file.to_string_lossy().into()).await.unwrap();
+    assert_eq!(out, UploadOutcome::Failed);
+    assert_eq!(puts.lock().unwrap().len(), 4, "one try and three retries");
+    assert_eq!(attempts(app_dir.path(), "P"), ("failed".into(), 1));
 }
 
 /// PikPak keeps a hidden placeholder under the name of an interrupted PUT, and a later PUT to that

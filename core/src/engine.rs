@@ -31,6 +31,9 @@ pub trait PlatformBridge: Send + Sync {
 }
 
 const THUMB_PX: u32 = 512;
+/// Seconds to wait before each new try of an upload whose connection dropped. Android cuts every
+/// open connection when the phone moves between mobile data and Wi-Fi.
+const NETWORK_RETRY_SECS: [u64; 3] = [2, 8, 20];
 const MAX_PHOTO_DOWNLOAD_FOR_THUMB: u64 = 80 * 1024 * 1024;
 const HEAD_BYTES: u64 = 256 * 1024;
 const VIEW_CACHE_MAX: u64 = 1024 * 1024 * 1024;
@@ -198,6 +201,7 @@ impl Engine {
     /// Confirm the upload landed with the right size; retry a little for eventual consistency.
     async fn verify(&self, local: &LocalRow, remote_path: &str) -> Result<UploadOutcome> {
         let dav = self.dav()?;
+        let mut dropped = None;
         for attempt in 0..4 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
@@ -208,8 +212,14 @@ impl Engine {
                     self.fail_upload(&local.local_id, &e)?;
                     return Ok(UploadOutcome::Failed);
                 }
+                // An error here would cancel the other uploads of the batch.
+                Err(e @ CoreError::Network { .. }) => {
+                    dropped = Some(e);
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
+            dropped = None;
             if let Some(e) = found {
                 if !e.is_dir && e.size == local.size {
                     let db = self.db();
@@ -224,6 +234,10 @@ impl Engine {
                     return Ok(UploadOutcome::Verified);
                 }
             }
+        }
+        if let Some(e) = dropped {
+            self.fail_upload(&local.local_id, &e)?;
+            return Ok(UploadOutcome::Failed);
         }
         self.db().set_local_state(
             &local.local_id,
@@ -252,8 +266,9 @@ impl Engine {
             local
         };
         let put_path = self.db().upload_path(&ticket.local_id)?;
-        let put_path = put_path.unwrap_or_else(|| ticket.remote_path.clone());
+        let mut put_path = put_path.unwrap_or_else(|| ticket.remote_path.clone());
         let mut attempt = 0;
+        let mut drops = 0;
         loop {
             use tokio::io::AsyncSeekExt;
             // A sent body is used up: each try reads the file again from the start.
@@ -262,6 +277,16 @@ impl Engine {
             match dav.put_open_file_try(&put_path, body, attempt).await {
                 Ok(()) => break,
                 Err(CoreError::RateLimited { .. }) if attempt < crate::dav::RATE_LIMIT_RETRIES => attempt += 1,
+                Err(e @ CoreError::Network { .. }) if drops < NETWORK_RETRY_SECS.len() => {
+                    let wait = NETWORK_RETRY_SECS[drops];
+                    drops += 1;
+                    self.log(format!("upload {}: {e}; trying again in {wait} s", ticket.remote_path));
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    self.discard_upload(&dav, &ticket.local_id, &put_path, &ticket.remote_path).await;
+                    // PikPak still holds the interrupted name, so this try needs a new one.
+                    put_path = naming::upload_temp_path(&ticket.remote_path, &upload_token(&ticket.local_id));
+                    self.db().set_upload_path(&ticket.local_id, Some(&put_path))?;
+                }
                 Err(e) => {
                     self.discard_upload(&dav, &ticket.local_id, &put_path, &ticket.remote_path).await;
                     self.fail_upload(&ticket.local_id, &e)?;
